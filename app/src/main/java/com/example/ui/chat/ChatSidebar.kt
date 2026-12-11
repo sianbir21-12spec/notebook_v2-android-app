@@ -1,0 +1,362 @@
+package com.example.ui.chat
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.R
+import com.example.data.model.ActiveRoom
+import com.example.data.model.Channel
+import com.example.data.model.UserProfile
+import com.example.data.model.UserStatus
+import com.example.data.model.buildDmRoomId
+import com.example.ui.components.CampusAvatar
+import com.example.ui.components.RoleBadge
+import com.example.ui.theme.LocalCampusPalette
+
+@Composable
+fun ChatSidebar(
+    currentUser: UserProfile?,
+    channels: List<Channel>,
+    classmates: List<UserProfile>,
+    activeRoom: ActiveRoom,
+    channelUnreads: Map<String, Int>,
+    dmUnreads: Map<String, Int>,
+    onSelectChannel: (String) -> Unit,
+    onSelectDmPeer: (String) -> Unit,
+    onOpenArcade: () -> Unit,
+    onOpenAdmin: () -> Unit,
+    onOpenProfile: () -> Unit,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalCampusPalette.current
+    val otherClassmates = classmates.filter { it.uid != currentUser?.uid }
+    val onlineCount = classmates.count { it.parsedStatus != UserStatus.AWAY && !it.banned }
+
+    Column(
+        modifier = modifier
+            .fillMaxHeight()
+            .background(palette.sidebarBg)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        // Brand Header
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.app_name),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "$onlineCount classmates active",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.onlineGreen
+                )
+            }
+            if (currentUser?.parsedRole?.isStaff == true) {
+                IconButton(
+                    onClick = onOpenAdmin,
+                    modifier = Modifier.testTag("sidebar_admin_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = stringResource(R.string.admin_content_desc),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        }
+
+        HorizontalDivider(color = palette.borderSubtle)
+
+        // Campus Arcade CTA Card
+        Surface(
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .clickable(onClick = onOpenArcade)
+                .testTag("sidebar_arcade_button")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SportsEsports,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.campus_arcade_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Text(
+                        text = "4 classic retro games",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            item {
+                Text(
+                    text = stringResource(R.string.channels_header).uppercase(),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                )
+            }
+
+            items(channels, key = { it.slug }) { channel ->
+                val selected = activeRoom is ActiveRoom.ChannelRoom && activeRoom.channelId == channel.slug
+                val unread = channelUnreads[channel.slug] ?: 0
+                Surface(
+                    color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                    else androidx.compose.ui.graphics.Color.Transparent,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onSelectChannel(channel.slug) }
+                        .testTag("channel_item_${channel.slug}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = channel.icon,
+                            fontSize = 16.sp,
+                            modifier = Modifier.width(24.dp)
+                        )
+                        Text(
+                            text = channel.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (selected) MaterialTheme.colorScheme.onSurface
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (channel.locked) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = "Channel locked",
+                                tint = palette.studyingAmber,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .padding(end = 2.dp)
+                            )
+                        }
+                        if (unread > 0) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = unread.coerceAtMost(99).toString(),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "${stringResource(R.string.classmates_header).uppercase()} (${otherClassmates.size})",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                )
+            }
+
+            if (otherClassmates.isEmpty()) {
+                item {
+                    Text(
+                        text = "No other classmates online yet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            } else {
+                items(otherClassmates, key = { it.uid }) { peer ->
+                    val dmId = currentUser?.uid?.let { buildDmRoomId(it, peer.uid) } ?: ""
+                    val selected = activeRoom is ActiveRoom.DirectMessageRoom && activeRoom.peerUid == peer.uid
+                    val unread = dmUnreads[dmId] ?: 0
+                    Surface(
+                        color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                        else androidx.compose.ui.graphics.Color.Transparent,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onSelectDmPeer(peer.uid) }
+                            .testTag("classmate_item_${peer.uid}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CampusAvatar(
+                                name = peer.name,
+                                pictureUrl = peer.picture,
+                                status = peer.parsedStatus,
+                                size = 34.dp
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = peer.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (peer.parsedRole.isStaff) {
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        RoleBadge(role = peer.parsedRole)
+                                    }
+                                }
+                                Text(
+                                    text = if (peer.banned) "Suspended" else if (peer.muted) "Muted" else peer.parsedStatus.label,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (unread > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primary)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = palette.borderSubtle)
+
+        // Current User Profile Footer
+        if (currentUser != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenProfile)
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                    .testTag("sidebar_profile_row"),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CampusAvatar(
+                    name = currentUser.name,
+                    pictureUrl = currentUser.picture,
+                    status = currentUser.parsedStatus,
+                    size = 40.dp
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = currentUser.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (currentUser.parsedRole.isStaff) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            RoleBadge(role = currentUser.parsedRole)
+                        }
+                    }
+                    Text(
+                        text = "${currentUser.parsedStatus.label} • Tap to edit",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier.testTag("sidebar_settings_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = stringResource(R.string.settings_content_desc),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}

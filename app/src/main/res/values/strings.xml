@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CampusConnect</string>
+    <string name="tagline">School Friend Group Chat</string>
+    <string name="sign_in_with_google">Sign in with Google</string>
+    <string name="auth_subtitle">Connect with classmates in real-time school channels, share study snaps, and play classic Campus Arcade games.</string>
+    <string name="channels_header">Channels</string>
+    <string name="direct_messages_header">Direct Messages</string>
+    <string name="classmates_header">Classmates</string>
+    <string name="campus_arcade_title">Campus Arcade</string>
+    <string name="admin_console_title">Campus Moderation</string>
+    <string name="settings_title">Appearance &amp; Alerts</string>
+    <string name="profile_title">Edit Profile</string>
+    <string name="channel_locked_notice">Channel is locked by staff. Read-only mode.</string>
+    <string name="muted_notice">You are currently muted by campus staff.</string>
+    <string name="banned_notice">Your account is suspended from CampusConnect.</string>
+    <string name="message_placeholder">Message #%1$s or type / for commands…</string>
+    <string name="dm_placeholder">Direct message %1$s…</string>
+    <string name="send_content_desc">Send message</string>
+    <string name="camera_content_desc">Take a photo with camera</string>
+    <string name="photo_picker_content_desc">Choose photo from gallery</string>
+    <string name="emoji_content_desc">Open emoji picker</string>
+    <string name="arcade_content_desc">Open Campus Arcade</string>
+    <string name="admin_content_desc">Open Campus Moderation Console</string>
+    <string name="settings_content_desc">Open theme and notification settings</string>
+    <string name="drawer_content_desc">Open channels and classmates drawer</string>
+</resources>

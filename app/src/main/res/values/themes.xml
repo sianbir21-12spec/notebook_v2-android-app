@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.CampusConnect" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/campus_midnight_bg</item>
+    </style>
+    <color name="campus_midnight_bg">#020617</color>
+</resources>

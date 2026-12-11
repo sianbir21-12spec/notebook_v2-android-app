@@ -1,0 +1,1252 @@
+package com.example.ui.chat
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AddReaction
+import androidx.compose.material.icons.rounded.Campaign
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.EmojiEmotions
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.data.model.ActiveRoom
+import com.example.data.model.BroadcastAnnouncement
+import com.example.data.model.BroadcastPriority
+import com.example.data.model.Channel
+import com.example.data.model.ChatMessage
+import com.example.data.model.UiState
+import com.example.data.model.UserProfile
+import com.example.ui.components.CampusAvatar
+import com.example.ui.components.CampusImage
+import com.example.ui.components.RoleBadge
+import com.example.ui.theme.LocalCampusPalette
+import com.example.util.ImageUtils
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private val QUICK_EMOJIS = listOf("👍", "❤️", "😂", "🔥", "📚", "🚀")
+
+private val EMOJI_CATEGORIES = linkedMapOf(
+    "Smileys" to listOf("😀", "😂", "🥳", "😎", "🤔", "😭", "🤯", "🙌", "👏", "🔥", "💯", "✨"),
+    "School" to listOf("📚", "📝", "🎓", "💻", "🧪", "📐", "🖊️", "📅", "⏰", "🏆", "💡", "🧠"),
+    "Fun" to listOf("🎮", "🕹️", "🎲", "🍕", "☕", "🎧", "🚀", "⚡", "🌈", "🎉", "🎵", "⭐"),
+    "Hands" to listOf("👍", "👎", "❤️", "🤝", "✌️", "🫶", "💪", "🙏", "👀", "🎯")
+)
+
+private val SLASH_COMMANDS = listOf(
+    "/arcade" to "Open Campus Arcade (4 retro games)",
+    "/roll" to "Roll a random number 1–100",
+    "/flip" to "Flip a coin (Heads or Tails)",
+    "/gif " to "Post a formatted GIF tag",
+    "/clear" to "Clear current room view locally",
+    "/help" to "List available slash commands"
+)
+
+@Composable
+fun ChatScreen(
+    viewModel: ChatViewModel,
+    onOpenArcade: () -> Unit,
+    onOpenAdmin: () -> Unit,
+    onOpenProfile: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val palette = LocalCampusPalette.current
+
+    val currentUser by viewModel.currentUserProfile.collectAsStateWithLifecycle()
+    val channelsState by viewModel.channelsState.collectAsStateWithLifecycle()
+    val classmatesState by viewModel.classmatesState.collectAsStateWithLifecycle()
+    val activeRoom by viewModel.activeRoom.collectAsStateWithLifecycle()
+    val messagesState by viewModel.activeMessagesState.collectAsStateWithLifecycle()
+    val channelUnreads by viewModel.channelUnreadCounts.collectAsStateWithLifecycle()
+    val dmUnreads by viewModel.dmUnreadCounts.collectAsStateWithLifecycle()
+    val typingUsers by viewModel.typingUsers.collectAsStateWithLifecycle()
+    val composerText by viewModel.composerText.collectAsStateWithLifecycle()
+    val stagedPhoto by viewModel.stagedPhotoDataUri.collectAsStateWithLifecycle()
+    val activeBroadcast by viewModel.activeBroadcast.collectAsStateWithLifecycle()
+    val dismissedBroadcastSig by viewModel.dismissedBroadcastSig.collectAsStateWithLifecycle()
+    val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+
+    var showEmojiPicker by remember { mutableStateOf(false) }
+    var lightboxImage by remember { mutableStateOf<String?>(null) }
+    var actionTargetMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+
+    val channels = (channelsState as? UiState.Success)?.data ?: emptyList()
+    val classmates = (classmatesState as? UiState.Success)?.data ?: emptyList()
+
+    LaunchedEffect(Unit) {
+        viewModel.events.collect { ev ->
+            when (ev) {
+                is ChatUiEvent.ShowMessage -> snackbarHostState.showSnackbar(ev.text)
+                ChatUiEvent.OpenArcade -> onOpenArcade()
+            }
+        }
+    }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.stagePhotoFromUri(uri)
+        }
+    }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingCameraUri
+        if (success && uri != null) {
+            viewModel.stagePhotoFromUri(uri)
+        }
+        pendingCameraUri = null
+    }
+
+    fun launchCameraCapture() {
+        val file = ImageUtils.createTempCameraFile(context)
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        pendingCameraUri = uri
+        takePictureLauncher.launch(uri)
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchCameraCapture()
+        } else {
+            scope.launch {
+                snackbarHostState.showSnackbar("Camera permission is needed to take study snaps.")
+            }
+        }
+    }
+
+    fun onCameraClicked() {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            launchCameraCapture()
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isExpanded = maxWidth >= 840.dp
+
+        val sidebarContent: @Composable () -> Unit = {
+            ChatSidebar(
+                currentUser = currentUser,
+                channels = channels,
+                classmates = classmates,
+                activeRoom = activeRoom,
+                channelUnreads = channelUnreads,
+                dmUnreads = dmUnreads,
+                onSelectChannel = { slug ->
+                    viewModel.selectChannel(slug)
+                    if (!isExpanded) scope.launch { drawerState.close() }
+                },
+                onSelectDmPeer = { peerUid ->
+                    viewModel.openDirectMessage(peerUid)
+                    if (!isExpanded) scope.launch { drawerState.close() }
+                },
+                onOpenArcade = {
+                    if (!isExpanded) scope.launch { drawerState.close() }
+                    onOpenArcade()
+                },
+                onOpenAdmin = {
+                    if (!isExpanded) scope.launch { drawerState.close() }
+                    onOpenAdmin()
+                },
+                onOpenProfile = {
+                    if (!isExpanded) scope.launch { drawerState.close() }
+                    onOpenProfile()
+                },
+                onOpenSettings = {
+                    if (!isExpanded) scope.launch { drawerState.close() }
+                    onOpenSettings()
+                }
+            )
+        }
+
+        val mainChatPane: @Composable () -> Unit = {
+            val activeChannel: Channel? = when (activeRoom) {
+                is ActiveRoom.ChannelRoom ->
+                    channels.firstOrNull { it.slug == (activeRoom as ActiveRoom.ChannelRoom).channelId }
+
+                is ActiveRoom.DirectMessageRoom -> null
+            }
+            val dmPeer: UserProfile? = when (activeRoom) {
+                is ActiveRoom.DirectMessageRoom ->
+                    classmates.firstOrNull { it.uid == (activeRoom as ActiveRoom.DirectMessageRoom).peerUid }
+
+                is ActiveRoom.ChannelRoom -> null
+            }
+
+            Scaffold(
+                containerColor = MaterialTheme.colorScheme.background,
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                topBar = {
+                    ChatTopBar(
+                        showMenuButton = !isExpanded,
+                        activeChannel = activeChannel,
+                        dmPeer = dmPeer,
+                        currentUser = currentUser,
+                        themeEmoji = themeMode.emoji,
+                        onOpenDrawer = { scope.launch { drawerState.open() } },
+                        onOpenArcade = onOpenArcade,
+                        onOpenAdmin = onOpenAdmin,
+                        onCycleTheme = viewModel::cycleThemeMode,
+                        onOpenSettings = onOpenSettings
+                    )
+                },
+                bottomBar = {
+                    val isStaff = currentUser?.parsedRole?.isStaff == true
+                    val isLockedForUser = (activeChannel?.locked == true) && !isStaff
+                    val isMuted = currentUser?.muted == true
+                    val isBanned = currentUser?.banned == true
+
+                    ChatComposerSection(
+                        composerText = composerText,
+                        stagedPhoto = stagedPhoto,
+                        placeholder = when {
+                            activeChannel != null -> stringResource(R.string.message_placeholder, activeChannel.name)
+                            dmPeer != null -> stringResource(R.string.dm_placeholder, dmPeer.name)
+                            else -> "Type a message…"
+                        },
+                        isDisabled = isLockedForUser || isMuted || isBanned,
+                        disabledReason = when {
+                            isBanned -> stringResource(R.string.banned_notice)
+                            isMuted -> stringResource(R.string.muted_notice)
+                            isLockedForUser -> stringResource(R.string.channel_locked_notice)
+                            else -> null
+                        },
+                        showEmojiPicker = showEmojiPicker,
+                        onToggleEmojiPicker = { showEmojiPicker = !showEmojiPicker },
+                        onTextChange = viewModel::updateComposerText,
+                        onWrapFormat = viewModel::wrapComposerSelection,
+                        onInsertEmoji = viewModel::insertEmojiToComposer,
+                        onCameraClick = ::onCameraClicked,
+                        onGalleryClick = {
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        onClearPhoto = viewModel::clearStagedPhoto,
+                        onSend = viewModel::sendMessageOrCommand
+                    )
+                }
+            ) { innerPadding ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                ) {
+                    val broadcast = activeBroadcast
+                    val broadcastSig = broadcast?.let {
+                        "${it.title}|${it.message}|${it.updatedAt?.seconds ?: 0L}"
+                    } ?: ""
+                    if (broadcast != null && broadcast.active && broadcast.message.isNotBlank() && broadcastSig != dismissedBroadcastSig) {
+                        CampusBroadcastBanner(
+                            broadcast = broadcast,
+                            onDismiss = { viewModel.dismissBroadcast(broadcast) }
+                        )
+                    }
+
+                    val messageListState = rememberLazyListState()
+                    val msgs = (messagesState as? UiState.Success)?.data ?: emptyList()
+                    var lastScrolledRoom by remember { mutableStateOf("") }
+
+                    LaunchedEffect(msgs.size, activeRoom.roomId) {
+                        if (msgs.isNotEmpty()) {
+                            if (lastScrolledRoom != activeRoom.roomId) {
+                                lastScrolledRoom = activeRoom.roomId
+                                messageListState.scrollToItem(msgs.size - 1)
+                            } else {
+                                messageListState.animateScrollToItem(msgs.size - 1)
+                            }
+                        }
+                    }
+
+                    val pinnedMessages = remember(msgs) { msgs.filter { it.pinned } }
+                    if (pinnedMessages.isNotEmpty()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PushPin,
+                                    contentDescription = "Pinned",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Pinned: ${pinnedMessages.last().content.ifBlank { "Photo attachment" }}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        when (val state = messagesState) {
+                            UiState.Loading -> {
+                                CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                            }
+
+                            is UiState.Error -> {
+                                Column(
+                                    modifier = Modifier
+                                        .align(Alignment.Center)
+                                        .padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = state.message,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+
+                            is UiState.Success -> {
+                                if (state.data.isEmpty()) {
+                                    EmptyRoomPlaceholder(
+                                        title = activeChannel?.let { "#${it.name}" }
+                                            ?: dmPeer?.name
+                                            ?: "Campus Chat",
+                                        subtitle = activeChannel?.topic
+                                            ?: "Start a private conversation with your classmate.",
+                                        modifier = Modifier.align(Alignment.Center)
+                                    )
+                                } else {
+                                    LazyColumn(
+                                        state = messageListState,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(horizontal = 12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        item { Spacer(modifier = Modifier.height(6.dp)) }
+                                        items(state.data, key = { it.id }) { msg ->
+                                            ChatMessageCard(
+                                                message = msg,
+                                                currentUser = currentUser,
+                                                palette = palette,
+                                                onToggleReaction = { emoji ->
+                                                    viewModel.toggleReaction(msg, emoji)
+                                                },
+                                                onOpenActions = { actionTargetMessage = msg },
+                                                onImageClick = { img -> lightboxImage = img },
+                                                onAuthorClick = { uid ->
+                                                    if (uid != currentUser?.uid) {
+                                                        viewModel.openDirectMessage(uid)
+                                                    }
+                                                }
+                                            )
+                                        }
+                                        item { Spacer(modifier = Modifier.height(6.dp)) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (typingUsers.isNotEmpty()) {
+                        val names = typingUsers.joinToString(", ") { it.name }
+                        Text(
+                            text = "$names ${if (typingUsers.size == 1) "is" else "are"} typing…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        if (isExpanded) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                sidebarContent()
+                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    mainChatPane()
+                }
+            }
+        } else {
+            ModalNavigationDrawer(
+                drawerState = drawerState,
+                drawerContent = {
+                    ModalDrawerSheet(
+                        drawerContainerColor = palette.sidebarBg,
+                        modifier = Modifier.width(300.dp)
+                    ) {
+                        sidebarContent()
+                    }
+                }
+            ) {
+                mainChatPane()
+            }
+        }
+    }
+
+    // Message Action Dialog (Quick reactions, Pin/Unpin for staff, Delete)
+    val selectedMsg = actionTargetMessage
+    if (selectedMsg != null) {
+        val isStaff = currentUser?.parsedRole?.isStaff == true
+        val isOwn = selectedMsg.senderUid == currentUser?.uid
+        Dialog(onDismissRequest = { actionTargetMessage = null }) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = palette.surfaceElevated,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Text(
+                        text = "Message Actions",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        QUICK_EMOJIS.forEach { emoji ->
+                            Surface(
+                                color = palette.surfaceCard,
+                                shape = CircleShape,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        viewModel.toggleReaction(selectedMsg, emoji)
+                                        actionTargetMessage = null
+                                    }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(text = emoji, fontSize = 20.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    if (isStaff && activeRoom is ActiveRoom.ChannelRoom) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        TextButton(
+                            onClick = {
+                                viewModel.adminTogglePin(activeRoom.roomId, selectedMsg)
+                                actionTargetMessage = null
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Rounded.PushPin, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(if (selectedMsg.pinned) "Unpin Message" else "Pin to Channel")
+                        }
+                    }
+
+                    if (isOwn || isStaff) {
+                        TextButton(
+                            onClick = {
+                                if (isOwn) {
+                                    viewModel.deleteOwnMessage(selectedMsg)
+                                } else if (activeRoom is ActiveRoom.ChannelRoom) {
+                                    viewModel.adminDeleteMessage(activeRoom.roomId, selectedMsg.id)
+                                }
+                                actionTargetMessage = null
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                Icons.Rounded.Delete,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Delete Message", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Lightbox Photo Preview
+    val previewImg = lightboxImage
+    if (previewImg != null) {
+        Dialog(onDismissRequest = { lightboxImage = null }) {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = Color.Black,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    CampusImage(
+                        source = previewImg,
+                        contentDescription = "Full photo preview",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(440.dp),
+                        contentScale = ContentScale.Fit
+                    )
+                    IconButton(
+                        onClick = { lightboxImage = null },
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                            .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Close preview", tint = Color.White)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChatTopBar(
+    showMenuButton: Boolean,
+    activeChannel: Channel?,
+    dmPeer: UserProfile?,
+    currentUser: UserProfile?,
+    themeEmoji: String,
+    onOpenDrawer: () -> Unit,
+    onOpenArcade: () -> Unit,
+    onOpenAdmin: () -> Unit,
+    onCycleTheme: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val palette = LocalCampusPalette.current
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 3.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (showMenuButton) {
+                    IconButton(
+                        onClick = onOpenDrawer,
+                        modifier = Modifier.testTag("open_drawer_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Menu,
+                            contentDescription = stringResource(R.string.drawer_content_desc)
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 6.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = when {
+                                activeChannel != null -> "${activeChannel.icon} ${activeChannel.name}"
+                                dmPeer != null -> "💬 ${dmPeer.name}"
+                                else -> "CampusConnect"
+                            },
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (activeChannel?.locked == true) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = "Locked",
+                                tint = palette.studyingAmber,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = when {
+                            activeChannel != null -> activeChannel.topic
+                            dmPeer != null -> "${dmPeer.parsedStatus.label} • Direct Message"
+                            else -> ""
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                IconButton(
+                    onClick = onOpenArcade,
+                    modifier = Modifier.testTag("topbar_arcade_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SportsEsports,
+                        contentDescription = stringResource(R.string.arcade_content_desc),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                if (currentUser?.parsedRole?.isStaff == true) {
+                    IconButton(
+                        onClick = onOpenAdmin,
+                        modifier = Modifier.testTag("topbar_admin_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shield,
+                            contentDescription = stringResource(R.string.admin_content_desc),
+                            tint = MaterialTheme.colorScheme.tertiary
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = onCycleTheme,
+                    modifier = Modifier.testTag("topbar_theme_button")
+                ) {
+                    Text(text = themeEmoji, fontSize = 18.sp)
+                }
+
+                IconButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier.testTag("topbar_settings_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = stringResource(R.string.settings_content_desc)
+                    )
+                }
+            }
+            HorizontalDivider(color = palette.borderSubtle)
+        }
+    }
+}
+
+@Composable
+private fun CampusBroadcastBanner(
+    broadcast: BroadcastAnnouncement,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalCampusPalette.current
+    val bannerColor = when (broadcast.parsedPriority) {
+        BroadcastPriority.URGENT -> palette.dangerRose
+        BroadcastPriority.WARNING -> palette.studyingAmber
+        BroadcastPriority.CELEBRATION -> palette.celebrationViolet
+        BroadcastPriority.INFO -> MaterialTheme.colorScheme.primary
+    }
+    Surface(
+        color = bannerColor.copy(alpha = 0.16f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, bannerColor.copy(alpha = 0.4f))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Campaign,
+                contentDescription = "Announcement",
+                tint = bannerColor,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                if (broadcast.title.isNotBlank()) {
+                    Text(
+                        text = broadcast.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = bannerColor
+                    )
+                }
+                Text(
+                    text = broadcast.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+            IconButton(onClick = onDismiss) {
+                Icon(Icons.Rounded.Close, contentDescription = "Dismiss announcement", modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyRoomPlaceholder(
+    title: String,
+    subtitle: String,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalCampusPalette.current
+    Surface(
+        color = palette.surfaceElevated,
+        shape = RoundedCornerShape(20.dp),
+        modifier = modifier
+            .padding(24.dp)
+            .border(1.dp, palette.borderSubtle, RoundedCornerShape(20.dp))
+    ) {
+        Column(
+            modifier = Modifier.padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = "Welcome to $title",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChatMessageCard(
+    message: ChatMessage,
+    currentUser: UserProfile?,
+    palette: com.example.ui.theme.CampusPalette,
+    onToggleReaction: (String) -> Unit,
+    onOpenActions: () -> Unit,
+    onImageClick: (String) -> Unit,
+    onAuthorClick: (String) -> Unit
+) {
+    val isMine = message.senderUid == currentUser?.uid
+    val timeFormat = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
+    val timestampText = remember(message.createdAt) {
+        val date = message.createdAt?.toDate() ?: Date()
+        timeFormat.format(date)
+    }
+
+    Surface(
+        color = if (isMine) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.24f)
+        else palette.surfaceElevated.copy(alpha = 0.85f),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = 1.dp,
+                color = if (message.pinned) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                else palette.borderSubtle,
+                shape = RoundedCornerShape(16.dp)
+            )
+            .clickable(onClick = onOpenActions)
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            CampusAvatar(
+                name = message.senderName,
+                pictureUrl = message.senderPicture,
+                size = 38.dp,
+                modifier = Modifier.clickable { onAuthorClick(message.senderUid) }
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = message.senderName,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        RoleBadge(role = message.parsedSenderRole)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = timestampText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(
+                        onClick = onOpenActions,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AddReaction,
+                            contentDescription = "Message actions",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                if (message.content.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    val annotated = remember(message.content, currentUser?.name, palette) {
+                        formatChatMessageText(
+                            raw = message.content,
+                            currentUserName = currentUser?.name ?: "",
+                            primaryColor = Color(0xFF818CF8),
+                            palette = palette
+                        )
+                    }
+                    Text(
+                        text = annotated,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
+                val attachment = message.image
+                if (!attachment.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    CampusImage(
+                        source = attachment,
+                        contentDescription = "Shared photo",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(210.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onImageClick(attachment) },
+                        contentScale = ContentScale.Crop
+                    )
+                }
+
+                if (message.reactions.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        message.reactions.forEach { (emoji, uids) ->
+                            val reactedByMe = currentUser?.uid in uids
+                            Surface(
+                                color = if (reactedByMe) MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
+                                else palette.surfaceCard,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (reactedByMe) MaterialTheme.colorScheme.primary else palette.borderSubtle,
+                                        shape = RoundedCornerShape(999.dp)
+                                    )
+                                    .clickable { onToggleReaction(emoji) }
+                            ) {
+                                Text(
+                                    text = "$emoji ${uids.size}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val readersCount = (message.seenBy.size - 1).coerceAtLeast(0)
+                if (isMine && readersCount > 0) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Seen by $readersCount",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChatComposerSection(
+    composerText: String,
+    stagedPhoto: String?,
+    placeholder: String,
+    isDisabled: Boolean,
+    disabledReason: String?,
+    showEmojiPicker: Boolean,
+    onToggleEmojiPicker: () -> Unit,
+    onTextChange: (String) -> Unit,
+    onWrapFormat: (String, String) -> Unit,
+    onInsertEmoji: (String) -> Unit,
+    onCameraClick: () -> Unit,
+    onGalleryClick: () -> Unit,
+    onClearPhoto: () -> Unit,
+    onSend: () -> Unit
+) {
+    val palette = LocalCampusPalette.current
+    val showSlashMenu = composerText.startsWith("/") && !composerText.contains(" ")
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 4.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .imePadding()
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            HorizontalDivider(color = palette.borderSubtle)
+
+            AnimatedVisibility(visible = showSlashMenu) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.surfaceElevated)
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    SLASH_COMMANDS
+                        .filter { it.first.startsWith(composerText.lowercase()) }
+                        .forEach { (cmd, desc) ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        onTextChange(cmd)
+                                        if (cmd == "/arcade") onSend()
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = cmd.trim(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Text(
+                                    text = desc,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                }
+            }
+
+            AnimatedVisibility(visible = showEmojiPicker) {
+                var selectedTab by remember { mutableStateOf("Smileys") }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.surfaceElevated)
+                        .padding(12.dp)
+                ) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(EMOJI_CATEGORIES.keys.toList()) { category ->
+                            Surface(
+                                color = if (selectedTab == category) MaterialTheme.colorScheme.primary
+                                else palette.surfaceCard,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { selectedTab = category }
+                            ) {
+                                Text(
+                                    text = category,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (selectedTab == category) MaterialTheme.colorScheme.onPrimary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        EMOJI_CATEGORIES[selectedTab].orEmpty().forEach { emoji ->
+                            Surface(
+                                color = palette.surfaceCard,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onInsertEmoji(emoji) }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(text = emoji, fontSize = 20.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (stagedPhoto != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CampusImage(
+                        source = stagedPhoto,
+                        contentDescription = "Staged attachment",
+                        modifier = Modifier
+                            .size(58.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "Photo ready to send",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onClearPhoto) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Remove photo")
+                    }
+                }
+            }
+
+            if (disabledReason != null) {
+                Text(
+                    text = disabledReason,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.studyingAmber,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
+                )
+            } else {
+                // Formatting & Media Quick Row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FormatChip("B") { onWrapFormat("**", "**") }
+                    FormatChip("I") { onWrapFormat("_", "_") }
+                    FormatChip("S") { onWrapFormat("~", "~") }
+                    FormatChip("</>") { onWrapFormat("`", "`") }
+
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    IconButton(
+                        onClick = onToggleEmojiPicker,
+                        modifier = Modifier.testTag("composer_emoji_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.EmojiEmotions,
+                            contentDescription = stringResource(R.string.emoji_content_desc),
+                            tint = if (showEmojiPicker) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(
+                        onClick = onCameraClick,
+                        modifier = Modifier.testTag("composer_camera_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhotoCamera,
+                            contentDescription = stringResource(R.string.camera_content_desc),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(
+                        onClick = onGalleryClick,
+                        modifier = Modifier.testTag("composer_gallery_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhotoLibrary,
+                            contentDescription = stringResource(R.string.photo_picker_content_desc),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = composerText,
+                        onValueChange = { if (it.length <= 2000) onTextChange(it) },
+                        placeholder = {
+                            Text(
+                                text = placeholder,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        maxLines = 4,
+                        shape = RoundedCornerShape(16.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = palette.borderSubtle,
+                            focusedContainerColor = palette.surfaceElevated,
+                            unfocusedContainerColor = palette.surfaceElevated
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("message_input")
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    val canSend = !isDisabled && (composerText.isNotBlank() || stagedPhoto != null)
+                    Surface(
+                        color = if (canSend) MaterialTheme.colorScheme.primary else palette.surfaceCard,
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = canSend, onClick = onSend)
+                            .testTag("send_message_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Send,
+                                contentDescription = stringResource(R.string.send_content_desc),
+                                tint = if (canSend) MaterialTheme.colorScheme.onPrimary
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FormatChip(label: String, onClick: () -> Unit) {
+    val palette = LocalCampusPalette.current
+    Surface(
+        color = palette.surfaceCard,
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier
+            .padding(horizontal = 3.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+        )
+    }
+}

@@ -1,0 +1,201 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public campus profile, presence status, and moderation flags for a signed-in student or staff member.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID matching document ID." },
+        "name": { "type": "string", "description": "Display name (2..60 chars)." },
+        "picture": { "type": "string", "description": "Avatar URL or compressed JPEG data URI." },
+        "status": { "type": "string", "enum": ["online", "studying", "away"], "description": "Presence state." },
+        "role": { "type": "string", "enum": ["student", "moderator", "admin"], "description": "RBAC role." },
+        "muted": { "type": "boolean", "description": "Whether the member is currently muted by staff." },
+        "banned": { "type": "boolean", "description": "Whether the member is currently banned by staff." },
+        "campusScope": { "type": "string", "enum": ["campus_default"], "description": "Campus directory partition key." },
+        "lastSeen": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+      },
+      "required": ["uid", "name", "picture", "status", "role", "muted", "banned", "campusScope", "lastSeen", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII record containing the user's verified email address.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "ReadState": {
+      "title": "ReadState",
+      "description": "Per-room last read timestamp for unread badge tracking.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string" },
+        "lastReadAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+      },
+      "required": ["roomId", "lastReadAt", "updatedAt"]
+    },
+    "AdminRoleRecord": {
+      "title": "AdminRoleRecord",
+      "description": "Authoritative staff role registry for security rule RBAC checks.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "role": { "type": "string", "enum": ["moderator", "admin"] },
+        "assignedBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+      },
+      "required": ["uid", "role", "assignedBy", "createdAt", "updatedAt"]
+    },
+    "Channel": {
+      "title": "Channel",
+      "description": "School group chat channel room metadata.",
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string" },
+        "name": { "type": "string" },
+        "topic": { "type": "string" },
+        "icon": { "type": "string" },
+        "locked": { "type": "boolean" },
+        "campusScope": { "type": "string", "enum": ["campus_default"] },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+      },
+      "required": ["slug", "name", "topic", "icon", "locked", "campusScope", "createdBy", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Message inside a school channel or 1-on-1 DM thread.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string" },
+        "roomType": { "type": "string", "enum": ["channel", "dm"] },
+        "senderUid": { "type": "string" },
+        "senderName": { "type": "string" },
+        "senderPicture": { "type": "string" },
+        "senderRole": { "type": "string", "enum": ["student", "moderator", "admin"] },
+        "content": { "type": "string" },
+        "image": { "type": "string", "description": "Optional compressed JPEG data URI." },
+        "pinned": { "type": "boolean" },
+        "reactions": { "type": "object", "description": "Map of emoji to list of reacting UIDs." },
+        "seenBy": { "type": "array", "description": "Bounded list of UIDs who read this message." },
+        "participantUids": { "type": "array", "description": "Two participant UIDs for DM messages." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+      },
+      "required": ["roomId", "roomType", "senderUid", "senderName", "senderPicture", "senderRole", "content", "pinned", "reactions", "seenBy", "createdAt", "updatedAt"]
+    },
+    "TypingStatus": {
+      "title": "TypingStatus",
+      "description": "Ephemeral typing indicator state for a user in a channel.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "name": { "type": "string" },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+      },
+      "required": ["uid", "name", "active", "updatedAt"]
+    },
+    "DmThread": {
+      "title": "DmThread",
+      "description": "1-on-1 private direct message thread metadata.",
+      "type": "object",
+      "properties": {
+        "participantUids": { "type": "array" },
+        "lastMessagePreview": { "type": "string" },
+        "lastSenderUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+      },
+      "required": ["participantUids", "lastMessagePreview", "lastSenderUid", "createdAt", "updatedAt"]
+    },
+    "BroadcastAnnouncement": {
+      "title": "BroadcastAnnouncement",
+      "description": "Live school-wide campus announcement banner.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "priority": { "type": "string", "enum": ["info", "warning", "urgent", "celebration"] },
+        "active": { "type": "boolean" },
+        "campusScope": { "type": "string", "enum": ["campus_default"] },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+      },
+      "required": ["title", "message", "priority", "active", "campusScope", "updatedByUid", "updatedByName", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable staff moderation and administration audit entry.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string" },
+        "targetName": { "type": "string" },
+        "details": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "actorName": { "type": "string" },
+        "authorizedStaffUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+      },
+      "required": ["action", "targetName", "details", "actorUid", "actorName", "authorizedStaffUids", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Public campus member profiles and moderation flags."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Private PII record isolated from classmate reads."
+    },
+    "/users/{userId}/read_states/{roomId}": {
+      "schema": { "$ref": "#/entities/ReadState" },
+      "description": "User-scoped read timestamps per channel/DM room."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRoleRecord" },
+      "description": "Authoritative staff role registry."
+    },
+    "/channels/{channelId}": {
+      "schema": { "$ref": "#/entities/Channel" },
+      "description": "School group chat channels."
+    },
+    "/channels/{channelId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages posted inside a school channel."
+    },
+    "/channels/{channelId}/typing/{userId}": {
+      "schema": { "$ref": "#/entities/TypingStatus" },
+      "description": "Active typing indicators inside a channel."
+    },
+    "/dm_threads/{dmId}": {
+      "schema": { "$ref": "#/entities/DmThread" },
+      "description": "Private 1-on-1 direct message thread metadata."
+    },
+    "/dm_threads/{dmId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Private 1-on-1 direct messages scoped to participantUids."
+    },
+    "/broadcasts/{broadcastId}": {
+      "schema": { "$ref": "#/entities/BroadcastAnnouncement" },
+      "description": "Active school-wide announcement banner."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Staff moderation audit trail."
+    }
+  }
+}

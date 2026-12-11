@@ -1,0 +1,9 @@
+{
+  "name": "CampusConnect",
+  "description": "Real-time school friend group chat Android app with channels, direct messages, camera photo sharing, classic inbuilt Campus Arcade minigames, customizable themes (Midnight, Ocean, Forest), local alerts, and campus moderation console.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
+

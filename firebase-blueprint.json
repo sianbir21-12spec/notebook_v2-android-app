@@ -2,18 +2,24 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Public campus profile, presence status, and moderation flags for a signed-in student or staff member.",
+      "description": "Public campus profile, academic class info, and moderation flags for a signed-in student or staff member.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "description": "Firebase Auth UID matching document ID." },
         "name": { "type": "string", "description": "Display name (2..60 chars)." },
         "picture": { "type": "string", "description": "Avatar URL or compressed JPEG data URI." },
-        "status": { "type": "string", "enum": ["online", "studying", "away"], "description": "Presence state." },
+        "status": { "type": "string", "enum": ["online", "studying", "away"], "description": "Legacy availability field retained for backwards compatibility." },
         "role": { "type": "string", "enum": ["student", "moderator", "admin"], "description": "RBAC role." },
         "muted": { "type": "boolean", "description": "Whether the member is currently muted by staff." },
         "banned": { "type": "boolean", "description": "Whether the member is currently banned by staff." },
         "campusScope": { "type": "string", "enum": ["campus_default"], "description": "Campus directory partition key." },
-        "lastSeen": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
+        "bio": { "type": "string", "description": "Optional short bio (<= 240 chars)." },
+        "classYear": { "type": "string", "description": "Optional class year label (<= 32 chars)." },
+        "major": { "type": "string", "description": "Optional academic major/track (<= 80 chars)." },
+        "studyGroup": { "type": "string", "description": "Optional study group badge (<= 80 chars)." },
+        "availability": { "type": "string", "enum": ["available", "studying", "busy"], "description": "User-selected availability status." },
+        "availabilityNote": { "type": "string", "description": "Optional short status note (<= 80 chars)." },
+        "lastSeen": { "type": "string", "format": "date-time", "description": "Legacy timestamp retained for backwards compatibility." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
       },
@@ -21,15 +27,115 @@
     },
     "UserPrivateInfo": {
       "title": "UserPrivateInfo",
-      "description": "Isolated PII record containing the user's verified email address.",
+      "description": "Physically isolated PII record containing verified email and optional linked phone number.",
       "type": "object",
       "properties": {
         "uid": { "type": "string" },
         "email": { "type": "string", "format": "email" },
+        "phoneNumber": { "type": "string", "description": "Optional E.164 phone number." },
+        "phoneVerified": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
       },
       "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "UserPrivatePreferences": {
+      "title": "UserPrivatePreferences",
+      "description": "Physically isolated user privacy and notification settings.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "showOnlineStatus": { "type": "boolean" },
+        "showLastSeen": { "type": "boolean" },
+        "allowDmFromClassmates": { "type": "boolean" },
+        "notifyInactiveChannels": { "type": "boolean" },
+        "notifyDirectMessages": { "type": "boolean" },
+        "notifyBroadcasts": { "type": "boolean" },
+        "notifyArcade": { "type": "boolean" },
+        "notifySecurity": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "showOnlineStatus", "showLastSeen", "allowDmFromClassmates", "createdAt", "updatedAt"]
+    },
+    "PresenceRecord": {
+      "title": "PresenceRecord",
+      "description": "Physically separated automatic presence and availability visibility state.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "campusScope": { "type": "string", "enum": ["campus_default"] },
+        "state": { "type": "string", "enum": ["online", "inactive", "away", "offline"] },
+        "availability": { "type": "string", "enum": ["available", "studying", "busy"] },
+        "visibility": { "type": "string", "enum": ["campus", "hidden"] },
+        "activeConnectionCount": { "type": "integer" },
+        "sessionId": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "campusScope", "state", "availability", "visibility", "activeConnectionCount", "updatedAt"]
+    },
+    "PresenceConnection": {
+      "title": "PresenceConnection",
+      "description": "Per-device presence lease for multi-device fallback alongside RTDB onDisconnect.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string" },
+        "uid": { "type": "string" },
+        "state": { "type": "string", "enum": ["online", "inactive", "away"] },
+        "lastHeartbeatAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sessionId", "uid", "state", "lastHeartbeatAt", "updatedAt"]
+    },
+    "LastSeenRecord": {
+      "title": "LastSeenRecord",
+      "description": "Physically isolated last-seen timestamp document deleted or gated when privacy hides last seen.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "campusScope": { "type": "string", "enum": ["campus_default"] },
+        "visibleToCampus": { "type": "boolean" },
+        "lastActiveAt": { "type": "string", "format": "date-time" },
+        "sessionId": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "campusScope", "visibleToCampus", "lastActiveAt", "updatedAt"]
+    },
+    "DeviceSession": {
+      "title": "DeviceSession",
+      "description": "Application-level signed-in device session record with irreversible revocation flag and FCM token.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string" },
+        "uid": { "type": "string" },
+        "deviceName": { "type": "string" },
+        "platform": { "type": "string" },
+        "appVersion": { "type": "string" },
+        "fcmToken": { "type": "string" },
+        "revoked": { "type": "boolean" },
+        "revokedAt": { "type": "string", "format": "date-time" },
+        "lastActiveAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sessionId", "uid", "deviceName", "platform", "appVersion", "revoked", "lastActiveAt", "createdAt", "updatedAt"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "User notification inbox item with category, read state, and deep link target.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "category": { "type": "string", "enum": ["message", "dm", "broadcast", "arcade", "security"] },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "deepLinkType": { "type": "string", "enum": ["channel", "dm", "arcade", "broadcast", "security"] },
+        "deepLinkRoomId": { "type": "string" },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "category", "title", "body", "deepLinkType", "deepLinkRoomId", "read", "createdAt", "updatedAt"]
     },
     "ReadState": {
       "title": "ReadState",
@@ -37,8 +143,8 @@
       "type": "object",
       "properties": {
         "roomId": { "type": "string" },
-        "lastReadAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+        "lastReadAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["roomId", "lastReadAt", "updatedAt"]
     },
@@ -50,8 +156,8 @@
         "uid": { "type": "string" },
         "role": { "type": "string", "enum": ["moderator", "admin"] },
         "assignedBy": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "role", "assignedBy", "createdAt", "updatedAt"]
     },
@@ -67,14 +173,14 @@
         "locked": { "type": "boolean" },
         "campusScope": { "type": "string", "enum": ["campus_default"] },
         "createdBy": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["slug", "name", "topic", "icon", "locked", "campusScope", "createdBy", "createdAt", "updatedAt"]
     },
     "ChatMessage": {
       "title": "ChatMessage",
-      "description": "Message inside a school channel or 1-on-1 DM thread.",
+      "description": "Message inside a school channel or 1-on-1 DM thread supporting replies and sender edits.",
       "type": "object",
       "properties": {
         "roomId": { "type": "string" },
@@ -84,25 +190,31 @@
         "senderPicture": { "type": "string" },
         "senderRole": { "type": "string", "enum": ["student", "moderator", "admin"] },
         "content": { "type": "string" },
-        "image": { "type": "string", "description": "Optional compressed JPEG data URI." },
+        "image": { "type": "string" },
         "pinned": { "type": "boolean" },
-        "reactions": { "type": "object", "description": "Map of emoji to list of reacting UIDs." },
-        "seenBy": { "type": "array", "description": "Bounded list of UIDs who read this message." },
-        "participantUids": { "type": "array", "description": "Two participant UIDs for DM messages." },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+        "reactions": { "type": "object" },
+        "seenBy": { "type": "array" },
+        "participantUids": { "type": "array" },
+        "replyToId": { "type": "string" },
+        "replyToSenderName": { "type": "string" },
+        "replyToPreview": { "type": "string" },
+        "sessionId": { "type": "string" },
+        "editedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["roomId", "roomType", "senderUid", "senderName", "senderPicture", "senderRole", "content", "pinned", "reactions", "seenBy", "createdAt", "updatedAt"]
     },
     "TypingStatus": {
       "title": "TypingStatus",
-      "description": "Ephemeral typing indicator state for a user in a channel.",
+      "description": "Ephemeral typing indicator state for a user in a channel or DM thread.",
       "type": "object",
       "properties": {
         "uid": { "type": "string" },
         "name": { "type": "string" },
         "active": { "type": "boolean" },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+        "participantUids": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "name", "active", "updatedAt"]
     },
@@ -114,10 +226,29 @@
         "participantUids": { "type": "array" },
         "lastMessagePreview": { "type": "string" },
         "lastSenderUid": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+        "sessionId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["participantUids", "lastMessagePreview", "lastSenderUid", "createdAt", "updatedAt"]
+    },
+    "ArcadeScore": {
+      "title": "ArcadeScore",
+      "description": "Validated high score entry for one of the four classic in-built Arcade games.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "playerName": { "type": "string" },
+        "playerPicture": { "type": "string" },
+        "gameKey": { "type": "string", "enum": ["snake", "space", "flappy", "brick"] },
+        "score": { "type": "integer" },
+        "durationMs": { "type": "integer" },
+        "campusScope": { "type": "string", "enum": ["campus_default"] },
+        "sessionId": { "type": "string" },
+        "achievedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "playerName", "playerPicture", "gameKey", "score", "durationMs", "campusScope", "sessionId", "achievedAt", "updatedAt"]
     },
     "BroadcastAnnouncement": {
       "title": "BroadcastAnnouncement",
@@ -131,8 +262,8 @@
         "campusScope": { "type": "string", "enum": ["campus_default"] },
         "updatedByUid": { "type": "string" },
         "updatedByName": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["title", "message", "priority", "active", "campusScope", "updatedByUid", "updatedByName", "createdAt", "updatedAt"]
     },
@@ -147,7 +278,7 @@
         "actorUid": { "type": "string" },
         "actorName": { "type": "string" },
         "authorizedStaffUids": { "type": "array" },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+        "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["action", "targetName", "details", "actorUid", "actorName", "authorizedStaffUids", "createdAt"]
     }
@@ -155,15 +286,35 @@
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Public campus member profiles and moderation flags."
+      "description": "Public campus member profiles, class metadata, and moderation flags."
     },
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },
-      "description": "Private PII record isolated from classmate reads."
+      "description": "Physically isolated PII ('info') and private privacy/notification preferences ('preferences')."
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/DeviceSession" },
+      "description": "Device-level app sessions with irreversible revocation and FCM token."
+    },
+    "/users/{userId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "User-scoped notification history and deep-link targets."
     },
     "/users/{userId}/read_states/{roomId}": {
       "schema": { "$ref": "#/entities/ReadState" },
       "description": "User-scoped read timestamps per channel/DM room."
+    },
+    "/presence/{userId}": {
+      "schema": { "$ref": "#/entities/PresenceRecord" },
+      "description": "Physically separated automatic presence state & privacy-gated directory visibility."
+    },
+    "/presence/{userId}/connections/{sessionId}": {
+      "schema": { "$ref": "#/entities/PresenceConnection" },
+      "description": "Per-device connection leases for multi-device coordination."
+    },
+    "/last_seen/{userId}": {
+      "schema": { "$ref": "#/entities/LastSeenRecord" },
+      "description": "Physically separated last-seen timestamp gated by visibleToCampus."
     },
     "/admins/{userId}": {
       "schema": { "$ref": "#/entities/AdminRoleRecord" },
@@ -188,6 +339,14 @@
     "/dm_threads/{dmId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
       "description": "Private 1-on-1 direct messages scoped to participantUids."
+    },
+    "/dm_threads/{dmId}/typing/{userId}": {
+      "schema": { "$ref": "#/entities/TypingStatus" },
+      "description": "Participant-only typing indicators inside a DM thread."
+    },
+    "/arcade_scores/{scoreId}": {
+      "schema": { "$ref": "#/entities/ArcadeScore" },
+      "description": "Global Campus Arcade leaderboards for the 4 classic in-built games."
     },
     "/broadcasts/{broadcastId}": {
       "schema": { "$ref": "#/entities/BroadcastAnnouncement" },

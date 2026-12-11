@@ -56,6 +56,17 @@ service cloud.firestore {
              get(/databases/$(database)/documents/users/$(request.auth.uid)).data.muted == false;
     }
 
+    function isUnrevokedSession(userId, sessionId) {
+      return isValidId(sessionId) &&
+             exists(/databases/$(database)/documents/users/$(userId)/sessions/$(sessionId)) &&
+             get(/databases/$(database)/documents/users/$(userId)/sessions/$(sessionId)).data.revoked == false;
+    }
+
+    function isUnrevokedSessionIfPresent(userId, data) {
+      return !('sessionId' in data) ||
+             isUnrevokedSession(userId, data.sessionId);
+    }
+
     // --- VALIDATION HELPERS ---
     function isValidUserProfile(data) {
       return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
@@ -66,6 +77,12 @@ service cloud.firestore {
              data.muted is bool &&
              data.banned is bool &&
              data.campusScope == 'campus_default' &&
+             (!('bio' in data) || (data.bio is string && data.bio.size() <= 240)) &&
+             (!('classYear' in data) || (data.classYear is string && data.classYear.size() <= 32)) &&
+             (!('major' in data) || (data.major is string && data.major.size() <= 80)) &&
+             (!('studyGroup' in data) || (data.studyGroup is string && data.studyGroup.size() <= 80)) &&
+             (!('availability' in data) || (data.availability in ['available', 'studying', 'busy'])) &&
+             (!('availabilityNote' in data) || (data.availabilityNote is string && data.availabilityNote.size() <= 80)) &&
              data.lastSeen is timestamp && data.lastSeen <= request.time &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
@@ -74,6 +91,78 @@ service cloud.firestore {
     function isValidPrivateInfo(data, userId) {
       return data.uid == userId &&
              data.email is string && data.email.size() <= 160 &&
+             (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 24)) &&
+             (!('phoneVerified' in data) || (data.phoneVerified is bool)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidPrivatePreferences(data, userId) {
+      return data.uid == userId &&
+             data.showOnlineStatus is bool &&
+             data.showLastSeen is bool &&
+             data.allowDmFromClassmates is bool &&
+             (!('notifyInactiveChannels' in data) || (data.notifyInactiveChannels is bool)) &&
+             (!('notifyDirectMessages' in data) || (data.notifyDirectMessages is bool)) &&
+             (!('notifyBroadcasts' in data) || (data.notifyBroadcasts is bool)) &&
+             (!('notifyArcade' in data) || (data.notifyArcade is bool)) &&
+             (!('notifySecurity' in data) || (data.notifySecurity is bool)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidPresence(data, userId) {
+      return data.uid == userId &&
+             data.campusScope == 'campus_default' &&
+             data.state in ['online', 'inactive', 'away', 'offline'] &&
+             data.availability in ['available', 'studying', 'busy'] &&
+             data.visibility in ['campus', 'hidden'] &&
+             data.activeConnectionCount is int &&
+             data.activeConnectionCount >= 0 &&
+             data.activeConnectionCount <= 20 &&
+             (!('sessionId' in data) || (data.sessionId is string && data.sessionId.size() <= 128)) &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidPresenceConnection(data, userId, sessionId) {
+      return data.uid == userId &&
+             data.sessionId == sessionId &&
+             data.state in ['online', 'inactive', 'away'] &&
+             data.lastHeartbeatAt is timestamp && data.lastHeartbeatAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidLastSeen(data, userId) {
+      return data.uid == userId &&
+             data.campusScope == 'campus_default' &&
+             data.visibleToCampus is bool &&
+             data.lastActiveAt is timestamp && data.lastActiveAt <= request.time &&
+             (!('sessionId' in data) || (data.sessionId is string && data.sessionId.size() <= 128)) &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidDeviceSession(data, userId, sessionId) {
+      return data.uid == userId &&
+             data.sessionId == sessionId &&
+             data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 80 &&
+             data.platform is string && data.platform.size() >= 1 && data.platform.size() <= 32 &&
+             data.appVersion is string && data.appVersion.size() >= 1 && data.appVersion.size() <= 32 &&
+             (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() <= 512)) &&
+             data.revoked is bool &&
+             (!('revokedAt' in data) || (data.revokedAt is timestamp && data.revokedAt <= request.time)) &&
+             data.lastActiveAt is timestamp && data.lastActiveAt <= request.time &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidNotificationItem(data, userId) {
+      return data.uid == userId &&
+             data.category in ['message', 'dm', 'broadcast', 'arcade', 'security'] &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             data.body is string && data.body.size() >= 1 && data.body.size() <= 300 &&
+             data.deepLinkType in ['channel', 'dm', 'arcade', 'broadcast', 'security'] &&
+             data.deepLinkRoomId is string && data.deepLinkRoomId.size() <= 128 &&
+             data.read is bool &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -106,6 +195,11 @@ service cloud.firestore {
              data.seenBy is list && data.seenBy.size() <= 100 &&
              (data.seenBy.size() == 0 || data.seenBy[0] is string) &&
              (!('participantUids' in data) || (data.participantUids is list && data.participantUids.size() <= 2 && (data.participantUids.size() == 0 || data.participantUids[0] is string))) &&
+             (!('replyToId' in data) || (data.replyToId is string && data.replyToId.size() >= 1 && data.replyToId.size() <= 128)) &&
+             (!('replyToSenderName' in data) || (data.replyToSenderName is string && data.replyToSenderName.size() <= 60)) &&
+             (!('replyToPreview' in data) || (data.replyToPreview is string && data.replyToPreview.size() <= 140)) &&
+             (!('sessionId' in data) || (data.sessionId is string && data.sessionId.size() >= 1 && data.sessionId.size() <= 128)) &&
+             (!('editedAt' in data) || (data.editedAt is timestamp && data.editedAt <= request.time)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -118,7 +212,32 @@ service cloud.firestore {
              data.participantUids[0] != data.participantUids[1] &&
              data.lastMessagePreview is string && data.lastMessagePreview.size() <= 120 &&
              data.lastSenderUid is string && data.lastSenderUid.size() >= 1 && data.lastSenderUid.size() <= 128 &&
+             (!('sessionId' in data) || (data.sessionId is string && data.sessionId.size() >= 1 && data.sessionId.size() <= 128)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isPlausibleArcadeScore(gameKey, score, durationMs) {
+      return durationMs is int && durationMs >= 3000 && durationMs <= 7200000 &&
+             score is int && score >= 1 &&
+             (
+               (gameKey == 'snake' && score <= 5000 && score <= ((durationMs / 1000) + 3) * 15) ||
+               (gameKey == 'space' && score <= 100000 && score <= ((durationMs / 1000) + 3) * 120) ||
+               (gameKey == 'flappy' && score <= 1000 && score <= ((durationMs / 1000) + 3) * 2) ||
+               (gameKey == 'brick' && score <= 50000 && score <= ((durationMs / 1000) + 3) * 120)
+             );
+    }
+
+    function isValidArcadeScore(data, scoreId) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 60 &&
+             data.playerPicture is string && data.playerPicture.size() <= 300000 &&
+             data.gameKey in ['snake', 'space', 'flappy', 'brick'] &&
+             scoreId == (data.gameKey + '_' + data.uid) &&
+             isPlausibleArcadeScore(data.gameKey, data.score, data.durationMs) &&
+             data.campusScope == 'campus_default' &&
+             data.sessionId is string && data.sessionId.size() >= 1 && data.sessionId.size() <= 128 &&
+             data.achievedAt is timestamp && data.achievedAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
@@ -145,10 +264,10 @@ service cloud.firestore {
              data.createdAt is timestamp && data.createdAt <= request.time;
     }
 
-    // --- USERS (PUBLIC CAMPUS PROFILE + SPLIT PII + READ STATES) ---
+    // --- USERS (PUBLIC PROFILE + SPLIT PII/PREFS + SESSIONS + NOTIFICATIONS + READ STATES) ---
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) &&
-                    (request.auth.uid == userId || existing().campusScope == 'campus_default');
+                    (request.auth.uid == userId || (resource != null && existing().campusScope == 'campus_default'));
 
       allow list: if isSignedIn() && existing().campusScope == 'campus_default';
 
@@ -156,7 +275,7 @@ service cloud.firestore {
                        request.auth.uid == userId &&
                        incoming().uid == userId &&
                        incoming().keys().hasAll(['uid', 'name', 'picture', 'status', 'role', 'muted', 'banned', 'campusScope', 'lastSeen', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['uid', 'name', 'picture', 'status', 'role', 'muted', 'banned', 'campusScope', 'lastSeen', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'name', 'picture', 'status', 'role', 'muted', 'banned', 'campusScope', 'bio', 'classYear', 'major', 'studyGroup', 'availability', 'availabilityNote', 'lastSeen', 'createdAt', 'updatedAt']) &&
                        isValidUserProfile(incoming()) &&
                        incoming().muted == false &&
                        incoming().banned == false &&
@@ -168,19 +287,19 @@ service cloud.firestore {
                        incoming().campusScope == existing().campusScope &&
                        incoming().createdAt == existing().createdAt &&
                        (
-                         // Owner edits profile or presence (cannot touch role, muted, banned)
+                         // Owner edits profile, class tags, or availability (cannot touch role, muted, banned)
                          (request.auth.uid == userId &&
                           incoming().role == existing().role &&
                           incoming().muted == existing().muted &&
                           incoming().banned == existing().banned &&
-                          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'picture', 'status', 'lastSeen', 'updatedAt'])) ||
+                          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'picture', 'status', 'bio', 'classYear', 'major', 'studyGroup', 'availability', 'availabilityNote', 'lastSeen', 'updatedAt'])) ||
                          // Primary owner ensuring admin role on login
                          (request.auth.uid == userId &&
                           isOwnerAdmin() &&
                           incoming().role == 'admin' &&
                           incoming().muted == false &&
                           incoming().banned == false &&
-                          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'picture', 'status', 'role', 'lastSeen', 'updatedAt'])) ||
+                          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'picture', 'status', 'role', 'bio', 'classYear', 'major', 'studyGroup', 'availability', 'availabilityNote', 'lastSeen', 'updatedAt'])) ||
                          // Admin updates another member's role or mute/ban flags
                          (isAdmin() &&
                           request.auth.uid != userId &&
@@ -196,22 +315,91 @@ service cloud.firestore {
                        (request.auth.uid == userId || isAdmin());
 
       match /private/{docId} {
-        allow get: if isSignedIn() && docId == 'info' &&
-                      (request.auth.uid == userId || isAdmin());
+        allow get: if isSignedIn() && (
+                      (docId == 'info' && (request.auth.uid == userId || isAdmin())) ||
+                      (docId == 'preferences' && request.auth.uid == userId)
+                    );
         allow list: if false;
-        allow create: if isSignedIn() && docId == 'info' &&
+
+        allow create: if isSignedIn() && request.auth.uid == userId && (
+                         (docId == 'info' &&
+                          incoming().keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt']) &&
+                          incoming().keys().hasOnly(['uid', 'email', 'phoneNumber', 'phoneVerified', 'createdAt', 'updatedAt']) &&
+                          isValidPrivateInfo(incoming(), userId)) ||
+                         (docId == 'preferences' &&
+                          incoming().keys().hasAll(['uid', 'showOnlineStatus', 'showLastSeen', 'allowDmFromClassmates', 'createdAt', 'updatedAt']) &&
+                          incoming().keys().hasOnly(['uid', 'showOnlineStatus', 'showLastSeen', 'allowDmFromClassmates', 'notifyInactiveChannels', 'notifyDirectMessages', 'notifyBroadcasts', 'notifyArcade', 'notifySecurity', 'createdAt', 'updatedAt']) &&
+                          isValidPrivatePreferences(incoming(), userId))
+                       );
+
+        allow update: if isSignedIn() && request.auth.uid == userId && (
+                         (docId == 'info' &&
+                          isValidPrivateInfo(incoming(), userId) &&
+                          incoming().uid == existing().uid &&
+                          incoming().createdAt == existing().createdAt &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phoneNumber', 'phoneVerified', 'updatedAt'])) ||
+                         (docId == 'preferences' &&
+                          isValidPrivatePreferences(incoming(), userId) &&
+                          incoming().uid == existing().uid &&
+                          incoming().createdAt == existing().createdAt &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['showOnlineStatus', 'showLastSeen', 'allowDmFromClassmates', 'notifyInactiveChannels', 'notifyDirectMessages', 'notifyBroadcasts', 'notifyArcade', 'notifySecurity', 'updatedAt']))
+                       );
+
+        allow delete: if isSignedIn() && (
+                         (docId == 'info' && (request.auth.uid == userId || isAdmin())) ||
+                         (docId == 'preferences' && request.auth.uid == userId)
+                       );
+      }
+
+      match /sessions/{sessionId} {
+        allow get, list: if isSignedIn() && request.auth.uid == userId;
+
+        allow create: if isSignedIn() && isValidId(sessionId) &&
                          request.auth.uid == userId &&
-                         incoming().keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt']) &&
-                         isValidPrivateInfo(incoming(), userId);
-        allow update: if isSignedIn() && docId == 'info' &&
+                         incoming().keys().hasAll(['sessionId', 'uid', 'deviceName', 'platform', 'appVersion', 'revoked', 'lastActiveAt', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['sessionId', 'uid', 'deviceName', 'platform', 'appVersion', 'fcmToken', 'revoked', 'revokedAt', 'lastActiveAt', 'createdAt', 'updatedAt']) &&
+                         incoming().revoked == false &&
+                         !('revokedAt' in incoming()) &&
+                         isValidDeviceSession(incoming(), userId, sessionId);
+
+        allow update: if isSignedIn() && isValidId(sessionId) &&
                          request.auth.uid == userId &&
-                         isValidPrivateInfo(incoming(), userId) &&
+                         isValidDeviceSession(incoming(), userId, sessionId) &&
                          incoming().uid == existing().uid &&
+                         incoming().sessionId == existing().sessionId &&
                          incoming().createdAt == existing().createdAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
-        allow delete: if isSignedIn() && docId == 'info' &&
-                         (request.auth.uid == userId || isAdmin());
+                         existing().revoked == false &&
+                         (
+                           // Active session updates heartbeat / FCM token
+                           (incoming().revoked == false &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['deviceName', 'platform', 'appVersion', 'fcmToken', 'lastActiveAt', 'updatedAt'])) ||
+                           // Irreversible session revocation (false -> true only)
+                           (incoming().revoked == true &&
+                            'revokedAt' in incoming() &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['revoked', 'revokedAt', 'fcmToken', 'updatedAt']))
+                         );
+
+        allow delete: if isSignedIn() && isValidId(sessionId) && request.auth.uid == userId;
+      }
+
+      match /notifications/{notificationId} {
+        allow get, list: if isSignedIn() && request.auth.uid == userId;
+
+        allow create: if isSignedIn() && isValidId(notificationId) &&
+                         request.auth.uid == userId &&
+                         incoming().keys().hasAll(['uid', 'category', 'title', 'body', 'deepLinkType', 'deepLinkRoomId', 'read', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['uid', 'category', 'title', 'body', 'deepLinkType', 'deepLinkRoomId', 'read', 'createdAt', 'updatedAt']) &&
+                         isValidNotificationItem(incoming(), userId);
+
+        allow update: if isSignedIn() && isValidId(notificationId) &&
+                         request.auth.uid == userId &&
+                         isValidNotificationItem(incoming(), userId) &&
+                         incoming().uid == existing().uid &&
+                         incoming().category == existing().category &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt']);
+
+        allow delete: if isSignedIn() && isValidId(notificationId) && request.auth.uid == userId;
       }
 
       match /read_states/{roomId} {
@@ -233,6 +421,74 @@ service cloud.firestore {
       }
     }
 
+    // --- PHYSICALLY SEPARATED PRESENCE & LAST-SEEN ---
+    match /presence/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) &&
+                    (request.auth.uid == userId ||
+                     (resource != null && existing().campusScope == 'campus_default' && existing().visibility == 'campus'));
+
+      allow list: if isSignedIn() &&
+                     existing().campusScope == 'campus_default' &&
+                     existing().visibility == 'campus';
+
+      allow create: if isSignedIn() && isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().keys().hasAll(['uid', 'campusScope', 'state', 'availability', 'visibility', 'activeConnectionCount', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'campusScope', 'state', 'availability', 'visibility', 'activeConnectionCount', 'sessionId', 'updatedAt']) &&
+                       isValidPresence(incoming(), userId) &&
+                       isUnrevokedSessionIfPresent(userId, incoming());
+
+      allow update: if isSignedIn() && isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       isValidPresence(incoming(), userId) &&
+                       incoming().uid == existing().uid &&
+                       incoming().campusScope == existing().campusScope &&
+                       isUnrevokedSessionIfPresent(userId, incoming()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['state', 'availability', 'visibility', 'activeConnectionCount', 'sessionId', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+
+      match /connections/{sessionId} {
+        allow get, list: if isSignedIn() && request.auth.uid == userId;
+
+        allow create, update: if isSignedIn() && isValidId(userId) && isValidId(sessionId) &&
+                                 request.auth.uid == userId &&
+                                 incoming().keys().hasAll(['sessionId', 'uid', 'state', 'lastHeartbeatAt', 'updatedAt']) &&
+                                 incoming().keys().hasOnly(['sessionId', 'uid', 'state', 'lastHeartbeatAt', 'updatedAt']) &&
+                                 isValidPresenceConnection(incoming(), userId, sessionId) &&
+                                 isUnrevokedSession(userId, sessionId);
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(sessionId) && request.auth.uid == userId;
+      }
+    }
+
+    match /last_seen/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) &&
+                    (request.auth.uid == userId ||
+                     (resource != null && existing().campusScope == 'campus_default' && existing().visibleToCampus == true));
+
+      allow list: if isSignedIn() &&
+                     existing().campusScope == 'campus_default' &&
+                     existing().visibleToCampus == true;
+
+      allow create: if isSignedIn() && isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().keys().hasAll(['uid', 'campusScope', 'visibleToCampus', 'lastActiveAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'campusScope', 'visibleToCampus', 'lastActiveAt', 'sessionId', 'updatedAt']) &&
+                       isValidLastSeen(incoming(), userId) &&
+                       isUnrevokedSessionIfPresent(userId, incoming());
+
+      allow update: if isSignedIn() && isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       isValidLastSeen(incoming(), userId) &&
+                       incoming().uid == existing().uid &&
+                       incoming().campusScope == existing().campusScope &&
+                       isUnrevokedSessionIfPresent(userId, incoming()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['visibleToCampus', 'lastActiveAt', 'sessionId', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+    }
+
     // --- AUTHORITATIVE STAFF ROLE REGISTRY ---
     match /admins/{userId} {
       allow get: if isSignedIn() && isValidId(userId) &&
@@ -252,7 +508,8 @@ service cloud.firestore {
 
     // --- SCHOOL CHANNELS, MESSAGES & TYPING ---
     match /channels/{channelId} {
-      allow get: if isSignedIn() && isValidId(channelId) && existing().campusScope == 'campus_default';
+      allow get: if isSignedIn() && isValidId(channelId) &&
+                    (resource == null || existing().campusScope == 'campus_default');
       allow list: if isSignedIn() && existing().campusScope == 'campus_default';
 
       allow create: if isSignedIn() && isValidId(channelId) &&
@@ -280,10 +537,11 @@ service cloud.firestore {
 
         allow create: if isSignedIn() && isValidId(channelId) && isValidId(messageId) &&
                          incoming().keys().hasAll(['roomId', 'roomType', 'senderUid', 'senderName', 'senderPicture', 'senderRole', 'content', 'pinned', 'reactions', 'seenBy', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['roomId', 'roomType', 'senderUid', 'senderName', 'senderPicture', 'senderRole', 'content', 'image', 'pinned', 'reactions', 'seenBy', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['roomId', 'roomType', 'senderUid', 'senderName', 'senderPicture', 'senderRole', 'content', 'image', 'pinned', 'reactions', 'seenBy', 'replyToId', 'replyToSenderName', 'replyToPreview', 'sessionId', 'editedAt', 'createdAt', 'updatedAt']) &&
                          isValidMessage(incoming(), channelId, 'channel') &&
                          incoming().senderUid == request.auth.uid &&
                          (incoming().pinned == false || isStaff()) &&
+                         isUnrevokedSessionIfPresent(request.auth.uid, incoming()) &&
                          userNotBanned() &&
                          userNotMuted() &&
                          exists(/databases/$(database)/documents/channels/$(channelId)) &&
@@ -297,6 +555,12 @@ service cloud.firestore {
                          incoming().createdAt == existing().createdAt &&
                          userNotBanned() &&
                          (
+                           // Sender edits message content
+                           (existing().senderUid == request.auth.uid &&
+                            userNotMuted() &&
+                            'editedAt' in incoming() &&
+                            isUnrevokedSessionIfPresent(request.auth.uid, incoming()) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'editedAt', 'sessionId', 'updatedAt'])) ||
                            // Any non-banned member can react or mark seenBy
                            incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'updatedAt']) ||
                            incoming().diff(existing()).affectedKeys().hasOnly(['seenBy', 'updatedAt']) ||
@@ -310,7 +574,7 @@ service cloud.firestore {
 
       match /typing/{userId} {
         allow get: if isSignedIn() && isValidId(channelId) && isValidId(userId) &&
-                      (request.auth.uid == userId || existing().active == true);
+                      (request.auth.uid == userId || (resource != null && existing().active == true));
         allow list: if isSignedIn() && existing().active == true;
         allow create, update: if isSignedIn() && isValidId(channelId) && isValidId(userId) &&
                                  request.auth.uid == userId &&
@@ -324,16 +588,19 @@ service cloud.firestore {
       }
     }
 
-    // --- 1-ON-1 DIRECT MESSAGE THREADS & MESSAGES ---
+    // --- 1-ON-1 DIRECT MESSAGE THREADS, MESSAGES & TYPING ---
     match /dm_threads/{dmId} {
-      allow get, list: if isSignedIn() && request.auth.uid in existing().participantUids;
+      allow get: if isSignedIn() && isValidId(dmId) &&
+                    (resource == null || request.auth.uid in existing().participantUids);
+      allow list: if isSignedIn() && request.auth.uid in existing().participantUids;
 
       allow create: if isSignedIn() && isValidId(dmId) &&
                        incoming().keys().hasAll(['participantUids', 'lastMessagePreview', 'lastSenderUid', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['participantUids', 'lastMessagePreview', 'lastSenderUid', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['participantUids', 'lastMessagePreview', 'lastSenderUid', 'sessionId', 'createdAt', 'updatedAt']) &&
                        isValidDmThread(incoming()) &&
                        request.auth.uid in incoming().participantUids &&
                        incoming().lastSenderUid == request.auth.uid &&
+                       isUnrevokedSessionIfPresent(request.auth.uid, incoming()) &&
                        userNotBanned();
 
       allow update: if isSignedIn() && isValidId(dmId) &&
@@ -342,7 +609,8 @@ service cloud.firestore {
                        incoming().participantUids == existing().participantUids &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().lastSenderUid == request.auth.uid &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['lastMessagePreview', 'lastSenderUid', 'updatedAt']) &&
+                       isUnrevokedSessionIfPresent(request.auth.uid, incoming()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['lastMessagePreview', 'lastSenderUid', 'sessionId', 'updatedAt']) &&
                        userNotBanned();
 
       allow delete: if false;
@@ -352,12 +620,13 @@ service cloud.firestore {
 
         allow create: if isSignedIn() && isValidId(dmId) && isValidId(messageId) &&
                          incoming().keys().hasAll(['roomId', 'roomType', 'senderUid', 'senderName', 'senderPicture', 'senderRole', 'content', 'pinned', 'reactions', 'seenBy', 'participantUids', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['roomId', 'roomType', 'senderUid', 'senderName', 'senderPicture', 'senderRole', 'content', 'image', 'pinned', 'reactions', 'seenBy', 'participantUids', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['roomId', 'roomType', 'senderUid', 'senderName', 'senderPicture', 'senderRole', 'content', 'image', 'pinned', 'reactions', 'seenBy', 'participantUids', 'replyToId', 'replyToSenderName', 'replyToPreview', 'sessionId', 'editedAt', 'createdAt', 'updatedAt']) &&
                          isValidMessage(incoming(), dmId, 'dm') &&
                          incoming().senderUid == request.auth.uid &&
                          incoming().pinned == false &&
                          incoming().participantUids is list && incoming().participantUids.size() == 2 &&
                          request.auth.uid in incoming().participantUids &&
+                         isUnrevokedSessionIfPresent(request.auth.uid, incoming()) &&
                          userNotBanned() &&
                          userNotMuted() &&
                          exists(/databases/$(database)/documents/dm_threads/$(dmId)) &&
@@ -373,6 +642,11 @@ service cloud.firestore {
                          incoming().createdAt == existing().createdAt &&
                          userNotBanned() &&
                          (
+                           (existing().senderUid == request.auth.uid &&
+                            userNotMuted() &&
+                            'editedAt' in incoming() &&
+                            isUnrevokedSessionIfPresent(request.auth.uid, incoming()) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'editedAt', 'sessionId', 'updatedAt'])) ||
                            incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'updatedAt']) ||
                            incoming().diff(existing()).affectedKeys().hasOnly(['seenBy', 'updatedAt'])
                          );
@@ -380,12 +654,59 @@ service cloud.firestore {
         allow delete: if isSignedIn() && isValidId(dmId) && isValidId(messageId) &&
                          (existing().senderUid == request.auth.uid || isStaff());
       }
+
+      match /typing/{userId} {
+        allow get: if isSignedIn() && isValidId(dmId) && isValidId(userId) &&
+                      (resource == null || request.auth.uid in existing().participantUids);
+        allow list: if isSignedIn() && request.auth.uid in existing().participantUids;
+        allow create, update: if isSignedIn() && isValidId(dmId) && isValidId(userId) &&
+                                 request.auth.uid == userId &&
+                                 incoming().keys().hasAll(['uid', 'name', 'active', 'participantUids', 'updatedAt']) &&
+                                 incoming().keys().hasOnly(['uid', 'name', 'active', 'participantUids', 'updatedAt']) &&
+                                 incoming().uid == userId &&
+                                 incoming().name is string && incoming().name.size() >= 1 && incoming().name.size() <= 60 &&
+                                 incoming().active is bool &&
+                                 incoming().participantUids is list && incoming().participantUids.size() == 2 &&
+                                 request.auth.uid in incoming().participantUids &&
+                                 exists(/databases/$(database)/documents/dm_threads/$(dmId)) &&
+                                 incoming().participantUids == get(/databases/$(database)/documents/dm_threads/$(dmId)).data.participantUids &&
+                                 incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+        allow delete: if isSignedIn() && isValidId(dmId) && request.auth.uid == userId;
+      }
+    }
+
+    // --- GLOBAL CAMPUS ARCADE LEADERBOARD (4 CLASSIC GAMES) ---
+    match /arcade_scores/{scoreId} {
+      allow get: if isSignedIn() && isValidId(scoreId) &&
+                    (resource == null || existing().campusScope == 'campus_default');
+      allow list: if isSignedIn() && existing().campusScope == 'campus_default';
+
+      allow create: if isSignedIn() && isValidId(scoreId) &&
+                       incoming().keys().hasAll(['uid', 'playerName', 'playerPicture', 'gameKey', 'score', 'durationMs', 'campusScope', 'sessionId', 'achievedAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'playerName', 'playerPicture', 'gameKey', 'score', 'durationMs', 'campusScope', 'sessionId', 'achievedAt', 'updatedAt']) &&
+                       incoming().uid == request.auth.uid &&
+                       isValidArcadeScore(incoming(), scoreId) &&
+                       isUnrevokedSession(request.auth.uid, incoming().sessionId) &&
+                       userNotBanned();
+
+      allow update: if isSignedIn() && isValidId(scoreId) &&
+                       existing().uid == request.auth.uid &&
+                       incoming().uid == existing().uid &&
+                       incoming().gameKey == existing().gameKey &&
+                       incoming().campusScope == existing().campusScope &&
+                       incoming().score > existing().score &&
+                       isValidArcadeScore(incoming(), scoreId) &&
+                       isUnrevokedSession(request.auth.uid, incoming().sessionId) &&
+                       userNotBanned();
+
+      allow delete: if isSignedIn() && isValidId(scoreId) &&
+                       (existing().uid == request.auth.uid || isStaff());
     }
 
     // --- CAMPUS ANNOUNCEMENT BROADCASTS ---
     match /broadcasts/{broadcastId} {
       allow get: if isSignedIn() && broadcastId == 'active' &&
-                    existing().campusScope == 'campus_default';
+                    (resource == null || existing().campusScope == 'campus_default');
       allow list: if false;
       allow create: if isSignedIn() && broadcastId == 'active' &&
                        isStaff() &&

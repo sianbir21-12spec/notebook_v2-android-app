@@ -4,9 +4,12 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -26,6 +29,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.example.data.model.PresenceState
+import com.example.data.model.ResolvedPresence
+import com.example.data.model.UserAvailability
 import com.example.data.model.UserRole
 import com.example.data.model.UserStatus
 import com.example.ui.theme.LocalCampusPalette
@@ -72,6 +78,7 @@ fun CampusAvatar(
     name: String,
     pictureUrl: String,
     status: UserStatus? = null,
+    presenceState: PresenceState? = null,
     size: Dp = 36.dp,
     modifier: Modifier = Modifier
 ) {
@@ -102,12 +109,22 @@ fun CampusAvatar(
             }
         }
 
-        if (status != null) {
-            val dotColor = when (status) {
+        val dotColor = when {
+            presenceState != null -> when (presenceState) {
+                PresenceState.ONLINE -> palette.onlineGreen
+                PresenceState.INACTIVE -> palette.inactiveAmber
+                PresenceState.AWAY -> palette.awaySlate
+                PresenceState.OFFLINE -> palette.offlineGray
+            }
+            status != null -> when (status) {
                 UserStatus.ONLINE -> palette.onlineGreen
                 UserStatus.STUDYING -> palette.studyingAmber
                 UserStatus.AWAY -> palette.awaySlate
             }
+            else -> null
+        }
+
+        if (dotColor != null) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -147,6 +164,65 @@ fun RoleBadge(role: UserRole, modifier: Modifier = Modifier) {
             fontWeight = FontWeight.Bold,
             color = textColor,
             letterSpacing = 0.5.sp
+        )
+    }
+}
+
+fun formatRelativeLastSeen(lastSeenMs: Long?, nowMs: Long = System.currentTimeMillis()): String {
+    if (lastSeenMs == null || lastSeenMs <= 0L) return "Offline"
+    val diffSec = ((nowMs - lastSeenMs) / 1000L).coerceAtLeast(0L)
+    return when {
+        diffSec < 60L -> "Last seen just now"
+        diffSec < 3600L -> "Last seen ${diffSec / 60L}m ago"
+        diffSec < 86_400L -> "Last seen ${diffSec / 3600L}h ago"
+        else -> "Last seen ${diffSec / 86_400L}d ago"
+    }
+}
+
+fun formatPresenceSubtitle(resolved: ResolvedPresence): String {
+    if (resolved.isHidden) return "Status hidden"
+    val base = when (resolved.state) {
+        PresenceState.ONLINE -> "Online"
+        PresenceState.INACTIVE -> "Inactive"
+        PresenceState.AWAY -> "Away"
+        PresenceState.OFFLINE -> formatRelativeLastSeen(resolved.lastSeenAtMs)
+    }
+    val avail = when (resolved.availability) {
+        UserAvailability.STUDYING -> " • 📚 Studying"
+        UserAvailability.BUSY -> " • 🔕 Busy"
+        UserAvailability.AVAILABLE -> ""
+    }
+    return "$base$avail"
+}
+
+@Composable
+fun PresencePill(resolved: ResolvedPresence, modifier: Modifier = Modifier) {
+    val palette = LocalCampusPalette.current
+    val color = when {
+        resolved.isHidden -> palette.offlineGray
+        resolved.state == PresenceState.ONLINE -> palette.onlineGreen
+        resolved.state == PresenceState.INACTIVE -> palette.inactiveAmber
+        resolved.state == PresenceState.AWAY -> palette.awaySlate
+        else -> palette.offlineGray
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(color.copy(alpha = 0.14f))
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(color)
+        )
+        Spacer(modifier = Modifier.width(5.dp))
+        Text(
+            text = formatPresenceSubtitle(resolved),
+            style = MaterialTheme.typography.labelSmall,
+            color = color
         )
     }
 }

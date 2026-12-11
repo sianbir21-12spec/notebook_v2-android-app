@@ -15,28 +15,37 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -45,12 +54,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.data.model.ArcadeScoreEntry
 import com.example.data.preferences.ArcadeHighScores
 import com.example.ui.chat.ChatViewModel
+import com.example.ui.components.CampusAvatar
 import com.example.ui.theme.LocalCampusPalette
 
 private enum class ClassicGame(
@@ -73,10 +85,14 @@ fun ArcadeScreen(
 ) {
     val palette = LocalCampusPalette.current
     val highScores by viewModel.arcadeHighScores.collectAsStateWithLifecycle()
+    val leaderboards by viewModel.arcadeLeaderboards.collectAsStateWithLifecycle()
 
     var searchQuery by remember { mutableStateOf("") }
     var activeGame by remember { mutableStateOf<ClassicGame?>(null) }
     var latestScore by remember { mutableIntStateOf(0) }
+    var gameSessionStartMs by remember { mutableLongStateOf(0L) }
+    var selectedHubTab by remember { mutableIntStateOf(0) }
+    var selectedLeaderboardGame by remember { mutableStateOf(ClassicGame.SNAKE) }
 
     BackHandler(enabled = true) {
         if (activeGame != null) {
@@ -151,7 +167,8 @@ fun ArcadeScreen(
                 val best = bestFor(runningGame, highScores)
                 val onScore: (Int) -> Unit = { sc ->
                     latestScore = sc
-                    viewModel.recordArcadeScore(runningGame.key, sc)
+                    val elapsedMs = (System.currentTimeMillis() - gameSessionStartMs).coerceAtLeast(0L)
+                    viewModel.recordArcadeScore(runningGame.key, sc, elapsedMs)
                 }
                 val onShare: (Int) -> Unit = { sc ->
                     viewModel.shareArcadeScoreToChat(
@@ -170,115 +187,246 @@ fun ArcadeScreen(
                 }
             }
         } else {
-            val filtered = ClassicGame.entries.filter {
-                searchQuery.isBlank() ||
-                    it.title.contains(searchQuery, ignoreCase = true) ||
-                    it.description.contains(searchQuery, ignoreCase = true)
-            }
-
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
-                    .padding(16.dp)
             ) {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                    placeholder = { Text("Search classic games…") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("arcade_search_input")
-                )
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                Text(
-                    text = "Classic In-Built Retro Games (${filtered.size})",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 240.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.fillMaxSize()
+                TabRow(
+                    selectedTabIndex = selectedHubTab,
+                    containerColor = MaterialTheme.colorScheme.surface
                 ) {
-                    items(filtered, key = { it.key }) { game ->
-                        val best = bestFor(game, highScores)
-                        Surface(
-                            color = palette.surfaceElevated,
-                            shape = RoundedCornerShape(18.dp),
+                    Tab(
+                        selected = selectedHubTab == 0,
+                        onClick = { selectedHubTab = 0 },
+                        text = { Text("Classic Games") },
+                        icon = { Icon(Icons.Rounded.SportsEsports, contentDescription = null) },
+                        modifier = Modifier.testTag("arcade_games_tab")
+                    )
+                    Tab(
+                        selected = selectedHubTab == 1,
+                        onClick = { selectedHubTab = 1 },
+                        text = { Text("Global Top 10") },
+                        icon = { Icon(Icons.Rounded.EmojiEvents, contentDescription = null) },
+                        modifier = Modifier.testTag("arcade_leaderboard_tab")
+                    )
+                }
+
+                if (selectedHubTab == 0) {
+                    val filtered = ClassicGame.entries.filter {
+                        searchQuery.isBlank() ||
+                            it.title.contains(searchQuery, ignoreCase = true) ||
+                            it.description.contains(searchQuery, ignoreCase = true)
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(16.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                            placeholder = { Text("Search classic games…") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(18.dp))
-                                .border(1.dp, palette.borderSubtle, RoundedCornerShape(18.dp))
-                                .clickable {
-                                    latestScore = 0
-                                    activeGame = game
-                                }
-                                .testTag("arcade_card_${game.key}")
+                                .testTag("arcade_search_input")
+                        )
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Text(
+                            text = "Classic In-Built Retro Games (${filtered.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        LazyVerticalGrid(
+                            columns = GridCells.Adaptive(minSize = 240.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxSize()
                         ) {
-                            Column(modifier = Modifier.padding(16.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                            items(filtered, key = { it.key }) { game ->
+                                val best = bestFor(game, highScores)
+                                Surface(
+                                    color = palette.surfaceElevated,
+                                    shape = RoundedCornerShape(18.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .border(1.dp, palette.borderSubtle, RoundedCornerShape(18.dp))
+                                        .clickable {
+                                            latestScore = 0
+                                            gameSessionStartMs = System.currentTimeMillis()
+                                            activeGame = game
+                                        }
+                                        .testTag("arcade_card_${game.key}")
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(text = game.emoji, fontSize = 26.sp)
-                                    }
-                                    Surface(
-                                        color = palette.surfaceCard,
-                                        shape = RoundedCornerShape(999.dp)
-                                    ) {
+                                    Column(modifier = Modifier.padding(16.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(48.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(text = game.emoji, fontSize = 26.sp)
+                                            }
+                                            Surface(
+                                                color = palette.surfaceCard,
+                                                shape = RoundedCornerShape(999.dp)
+                                            ) {
+                                                Text(
+                                                    text = "Best: $best",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                                )
+                                            }
+                                        }
+
+                                        Spacer(modifier = Modifier.height(12.dp))
                                         Text(
-                                            text = "Best: $best",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                            text = game.title,
+                                            style = MaterialTheme.typography.titleLarge,
+                                            color = MaterialTheme.colorScheme.onSurface
                                         )
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = game.description,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+
+                                        Spacer(modifier = Modifier.height(14.dp))
+                                        Button(
+                                            onClick = {
+                                                latestScore = 0
+                                                gameSessionStartMs = System.currentTimeMillis()
+                                                activeGame = game
+                                            },
+                                            modifier = Modifier.fillMaxWidth().height(44.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Play Now")
+                                        }
                                     }
-                                }
-
-                                Spacer(modifier = Modifier.height(12.dp))
-                                Text(
-                                    text = game.title,
-                                    style = MaterialTheme.typography.titleLarge,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = game.description,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-
-                                Spacer(modifier = Modifier.height(14.dp))
-                                Button(
-                                    onClick = {
-                                        latestScore = 0
-                                        activeGame = game
-                                    },
-                                    modifier = Modifier.fillMaxWidth().height(44.dp)
-                                ) {
-                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Play Now")
                                 }
                             }
+                        }
+                    }
+                } else {
+                    LeaderboardView(
+                        selectedGame = selectedLeaderboardGame,
+                        entries = leaderboards[selectedLeaderboardGame.key].orEmpty(),
+                        onSelectGame = { selectedLeaderboardGame = it }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LeaderboardView(
+    selectedGame: ClassicGame,
+    entries: List<ArcadeScoreEntry>,
+    onSelectGame: (ClassicGame) -> Unit
+) {
+    val palette = LocalCampusPalette.current
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(ClassicGame.entries.size) { idx ->
+                val g = ClassicGame.entries[idx]
+                FilterChip(
+                    selected = g == selectedGame,
+                    onClick = { onSelectGame(g) },
+                    label = { Text("${g.emoji} ${g.title}") }
+                )
+            }
+        }
+
+        Text(
+            text = "Top 10 Global Scores • ${selectedGame.title}",
+            style = MaterialTheme.typography.titleMedium
+        )
+        Text(
+            text = "Firestore enforces duration (>=3s), score ceilings, and monotonic improvements; tamper-proof verification requires external server replay checks.",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        if (entries.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = "No scores posted for ${selectedGame.title} yet. Play a round to claim #1!",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                itemsIndexed(entries, key = { _, e -> "${e.gameKey}_${e.uid}" }) { idx, entry ->
+                    Surface(
+                        color = palette.surfaceElevated,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, palette.borderSubtle, RoundedCornerShape(14.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "#${idx + 1}",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = if (idx == 0) palette.studyingAmber else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.width(36.dp)
+                            )
+                            CampusAvatar(
+                                name = entry.playerName,
+                                pictureUrl = entry.playerPicture,
+                                size = 36.dp
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = entry.playerName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "${(entry.durationMs / 1000L)}s run",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Text(
+                                text = "${entry.score} pts",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                         }
                     }
                 }

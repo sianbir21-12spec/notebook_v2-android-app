@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material3.Button
@@ -27,8 +28,10 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -69,6 +72,7 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
 
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var showPhoneOtpDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         withFrameNanos { }
@@ -149,7 +153,7 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
                         shape = RoundedCornerShape(999.dp)
                     ) {
                         Text(
-                            text = "CAMPUSCONNECT",
+                            text = "CAMPUSCONNECT 10X",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
@@ -267,9 +271,56 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
                             )
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        HorizontalDivider(modifier = Modifier.weight(1f), color = palette.borderSubtle)
+                        Text(
+                            text = "  or  ",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        HorizontalDivider(modifier = Modifier.weight(1f), color = palette.borderSubtle)
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    OutlinedButton(
+                        onClick = { showPhoneOtpDialog = true },
+                        enabled = !isLoading,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("phone_sign_in_button"),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhoneAndroid,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Sign in with Phone (OTP)",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                    }
                 }
             }
         }
+    }
+
+    if (showPhoneOtpDialog) {
+        PhoneOtpDialog(
+            mode = PhoneOtpMode.SIGN_IN,
+            onDismiss = { showPhoneOtpDialog = false },
+            onSuccess = {
+                showPhoneOtpDialog = false
+                onAuthSuccess()
+            }
+        )
     }
 }
 

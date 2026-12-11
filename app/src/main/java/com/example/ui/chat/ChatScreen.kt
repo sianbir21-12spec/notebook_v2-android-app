@@ -35,21 +35,26 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddReaction
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EmojiEmotions
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Menu
-import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -79,10 +84,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -97,11 +104,15 @@ import com.example.data.model.BroadcastAnnouncement
 import com.example.data.model.BroadcastPriority
 import com.example.data.model.Channel
 import com.example.data.model.ChatMessage
+import com.example.data.model.PresenceState
+import com.example.data.model.ResolvedPresence
 import com.example.data.model.UiState
 import com.example.data.model.UserProfile
+import com.example.data.model.resolveEffectivePresence
 import com.example.ui.components.CampusAvatar
 import com.example.ui.components.CampusImage
 import com.example.ui.components.RoleBadge
+import com.example.ui.components.formatPresenceSubtitle
 import com.example.ui.theme.LocalCampusPalette
 import com.example.util.ImageUtils
 import kotlinx.coroutines.launch
@@ -142,6 +153,9 @@ fun ChatScreen(
     val currentUser by viewModel.currentUserProfile.collectAsStateWithLifecycle()
     val channelsState by viewModel.channelsState.collectAsStateWithLifecycle()
     val classmatesState by viewModel.classmatesState.collectAsStateWithLifecycle()
+    val presenceMap by viewModel.presenceMap.collectAsStateWithLifecycle()
+    val lastSeenMap by viewModel.lastSeenMap.collectAsStateWithLifecycle()
+    val studyGroupFilter by viewModel.studyGroupFilter.collectAsStateWithLifecycle()
     val activeRoom by viewModel.activeRoom.collectAsStateWithLifecycle()
     val messagesState by viewModel.activeMessagesState.collectAsStateWithLifecycle()
     val channelUnreads by viewModel.channelUnreadCounts.collectAsStateWithLifecycle()
@@ -149,17 +163,24 @@ fun ChatScreen(
     val typingUsers by viewModel.typingUsers.collectAsStateWithLifecycle()
     val composerText by viewModel.composerText.collectAsStateWithLifecycle()
     val stagedPhoto by viewModel.stagedPhotoDataUri.collectAsStateWithLifecycle()
+    val replyTarget by viewModel.replyTarget.collectAsStateWithLifecycle()
+    val editingMessage by viewModel.editingMessage.collectAsStateWithLifecycle()
     val activeBroadcast by viewModel.activeBroadcast.collectAsStateWithLifecycle()
     val dismissedBroadcastSig by viewModel.dismissedBroadcastSig.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+    val notifications by viewModel.notifications.collectAsStateWithLifecycle()
+    val unreadNotifCount by viewModel.unreadNotificationCount.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
 
     var showEmojiPicker by remember { mutableStateOf(false) }
+    var showSearchDialog by remember { mutableStateOf(false) }
+    var showNotificationsDialog by remember { mutableStateOf(false) }
     var lightboxImage by remember { mutableStateOf<String?>(null) }
     var actionTargetMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var scrollToMessageId by remember { mutableStateOf<String?>(null) }
 
     val channels = (channelsState as? UiState.Success)?.data ?: emptyList()
     val classmates = (classmatesState as? UiState.Success)?.data ?: emptyList()
@@ -169,6 +190,7 @@ fun ChatScreen(
             when (ev) {
                 is ChatUiEvent.ShowMessage -> snackbarHostState.showSnackbar(ev.text)
                 ChatUiEvent.OpenArcade -> onOpenArcade()
+                ChatUiEvent.OpenProfile -> onOpenProfile()
             }
         }
     }
@@ -176,18 +198,14 @@ fun ChatScreen(
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) {
-            viewModel.stagePhotoFromUri(uri)
-        }
+        if (uri != null) viewModel.stagePhotoFromUri(uri)
     }
 
     val takePictureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success ->
         val uri = pendingCameraUri
-        if (success && uri != null) {
-            viewModel.stagePhotoFromUri(uri)
-        }
+        if (success && uri != null) viewModel.stagePhotoFromUri(uri)
         pendingCameraUri = null
     }
 
@@ -201,12 +219,9 @@ fun ChatScreen(
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) {
-            launchCameraCapture()
-        } else {
-            scope.launch {
-                snackbarHostState.showSnackbar("Camera permission is needed to take study snaps.")
-            }
+        if (granted) launchCameraCapture()
+        else scope.launch {
+            snackbarHostState.showSnackbar("Camera permission is needed to take study snaps.")
         }
     }
 
@@ -215,14 +230,24 @@ fun ChatScreen(
             context,
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            launchCameraCapture()
-        } else {
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-        }
+        if (granted) launchCameraCapture()
+        else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        if (event.changes.any { it.pressed }) {
+                            viewModel.recordUserInteraction()
+                        }
+                    }
+                }
+            }
+    ) {
         val isExpanded = maxWidth >= 840.dp
 
         val sidebarContent: @Composable () -> Unit = {
@@ -230,9 +255,13 @@ fun ChatScreen(
                 currentUser = currentUser,
                 channels = channels,
                 classmates = classmates,
+                presenceMap = presenceMap,
+                lastSeenMap = lastSeenMap,
+                studyGroupFilter = studyGroupFilter,
                 activeRoom = activeRoom,
                 channelUnreads = channelUnreads,
                 dmUnreads = dmUnreads,
+                onSelectStudyGroupFilter = viewModel::setStudyGroupFilter,
                 onSelectChannel = { slug ->
                     viewModel.selectChannel(slug)
                     if (!isExpanded) scope.launch { drawerState.close() }
@@ -273,6 +302,9 @@ fun ChatScreen(
 
                 is ActiveRoom.ChannelRoom -> null
             }
+            val dmPeerPresence: ResolvedPresence? = dmPeer?.let { peer ->
+                resolveEffectivePresence(presenceMap[peer.uid], lastSeenMap[peer.uid], peer)
+            }
 
             Scaffold(
                 containerColor = MaterialTheme.colorScheme.background,
@@ -282,12 +314,14 @@ fun ChatScreen(
                         showMenuButton = !isExpanded,
                         activeChannel = activeChannel,
                         dmPeer = dmPeer,
+                        dmPeerPresence = dmPeerPresence,
                         currentUser = currentUser,
-                        themeEmoji = themeMode.emoji,
+                        unreadNotificationCount = unreadNotifCount,
                         onOpenDrawer = { scope.launch { drawerState.open() } },
+                        onOpenSearch = { showSearchDialog = true },
+                        onOpenNotifications = { showNotificationsDialog = true },
                         onOpenArcade = onOpenArcade,
                         onOpenAdmin = onOpenAdmin,
-                        onCycleTheme = viewModel::cycleThemeMode,
                         onOpenSettings = onOpenSettings
                     )
                 },
@@ -300,7 +334,10 @@ fun ChatScreen(
                     ChatComposerSection(
                         composerText = composerText,
                         stagedPhoto = stagedPhoto,
+                        replyTarget = replyTarget,
+                        editingMessage = editingMessage,
                         placeholder = when {
+                            editingMessage != null -> "Edit your message…"
                             activeChannel != null -> stringResource(R.string.message_placeholder, activeChannel.name)
                             dmPeer != null -> stringResource(R.string.dm_placeholder, dmPeer.name)
                             else -> "Type a message…"
@@ -314,6 +351,7 @@ fun ChatScreen(
                         },
                         showEmojiPicker = showEmojiPicker,
                         onToggleEmojiPicker = { showEmojiPicker = !showEmojiPicker },
+                        onCancelReplyOrEdit = viewModel::cancelReplyOrEdit,
                         onTextChange = viewModel::updateComposerText,
                         onWrapFormat = viewModel::wrapComposerSelection,
                         onInsertEmoji = viewModel::insertEmojiToComposer,
@@ -348,7 +386,16 @@ fun ChatScreen(
                     val msgs = (messagesState as? UiState.Success)?.data ?: emptyList()
                     var lastScrolledRoom by remember { mutableStateOf("") }
 
-                    LaunchedEffect(msgs.size, activeRoom.roomId) {
+                    LaunchedEffect(msgs.size, activeRoom.roomId, scrollToMessageId) {
+                        val jumpId = scrollToMessageId
+                        if (!jumpId.isNullOrBlank()) {
+                            val idx = msgs.indexOfFirst { it.id == jumpId }
+                            if (idx >= 0) {
+                                messageListState.animateScrollToItem(idx)
+                                scrollToMessageId = null
+                                return@LaunchedEffect
+                            }
+                        }
                         if (msgs.isNotEmpty()) {
                             if (lastScrolledRoom != activeRoom.roomId) {
                                 lastScrolledRoom = activeRoom.roomId
@@ -363,7 +410,9 @@ fun ChatScreen(
                     if (pinnedMessages.isNotEmpty()) {
                         Surface(
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { scrollToMessageId = pinnedMessages.last().id }
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
@@ -428,19 +477,21 @@ fun ChatScreen(
                                     ) {
                                         item { Spacer(modifier = Modifier.height(6.dp)) }
                                         items(state.data, key = { it.id }) { msg ->
+                                            val senderProfile = classmates.firstOrNull { it.uid == msg.senderUid }
+                                            val senderPresence = senderProfile?.let {
+                                                resolveEffectivePresence(presenceMap[it.uid], lastSeenMap[it.uid], it)
+                                            }
                                             ChatMessageCard(
                                                 message = msg,
                                                 currentUser = currentUser,
+                                                senderPresenceState = senderPresence?.state,
                                                 palette = palette,
-                                                onToggleReaction = { emoji ->
-                                                    viewModel.toggleReaction(msg, emoji)
-                                                },
+                                                onToggleReaction = { emoji -> viewModel.toggleReaction(msg, emoji) },
                                                 onOpenActions = { actionTargetMessage = msg },
+                                                onReplyQuoteClick = { targetId -> scrollToMessageId = targetId },
                                                 onImageClick = { img -> lightboxImage = img },
                                                 onAuthorClick = { uid ->
-                                                    if (uid != currentUser?.uid) {
-                                                        viewModel.openDirectMessage(uid)
-                                                    }
+                                                    if (uid != currentUser?.uid) viewModel.openDirectMessage(uid)
                                                 }
                                             )
                                         }
@@ -488,7 +539,6 @@ fun ChatScreen(
         }
     }
 
-    // Message Action Dialog (Quick reactions, Pin/Unpin for staff, Delete)
     val selectedMsg = actionTargetMessage
     if (selectedMsg != null) {
         val isStaff = currentUser?.parsedRole?.isStaff == true
@@ -529,8 +579,35 @@ fun ChatScreen(
                         }
                     }
 
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    TextButton(
+                        onClick = {
+                            viewModel.startReply(selectedMsg)
+                            actionTargetMessage = null
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("action_reply_button")
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.Reply, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Reply")
+                    }
+
+                    if (isOwn && selectedMsg.content.isNotBlank()) {
+                        TextButton(
+                            onClick = {
+                                viewModel.startEdit(selectedMsg)
+                                actionTargetMessage = null
+                            },
+                            modifier = Modifier.fillMaxWidth().testTag("action_edit_button")
+                        ) {
+                            Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Edit Message")
+                        }
+                    }
+
                     if (isStaff && activeRoom is ActiveRoom.ChannelRoom) {
-                        Spacer(modifier = Modifier.height(14.dp))
                         TextButton(
                             onClick = {
                                 viewModel.adminTogglePin(activeRoom.roomId, selectedMsg)
@@ -544,7 +621,7 @@ fun ChatScreen(
                         }
                     }
 
-                    if (isOwn || isStaff) {
+                    if (isOwn || (isStaff && activeRoom is ActiveRoom.ChannelRoom)) {
                         TextButton(
                             onClick = {
                                 if (isOwn) {
@@ -571,7 +648,34 @@ fun ChatScreen(
         }
     }
 
-    // Lightbox Photo Preview
+    if (showSearchDialog) {
+        BoundedSearchDialog(
+            onSearch = viewModel::searchLoadedScope,
+            onSelectResult = { res ->
+                if (res.roomType == "dm" && !res.peerUid.isNullOrBlank()) {
+                    viewModel.openDirectMessage(res.peerUid)
+                } else {
+                    viewModel.selectChannel(res.roomId)
+                }
+                if (!res.messageId.isNullOrBlank()) {
+                    scrollToMessageId = res.messageId
+                }
+            },
+            onDismiss = { showSearchDialog = false }
+        )
+    }
+
+    if (showNotificationsDialog) {
+        NotificationCenterDialog(
+            notifications = notifications,
+            onMarkRead = viewModel::markNotificationRead,
+            onMarkAllRead = viewModel::markAllNotificationsRead,
+            onClearAll = viewModel::clearNotifications,
+            onNavigateDeepLink = viewModel::handleDeepLink,
+            onDismiss = { showNotificationsDialog = false }
+        )
+    }
+
     val previewImg = lightboxImage
     if (previewImg != null) {
         Dialog(onDismissRequest = { lightboxImage = null }) {
@@ -610,12 +714,14 @@ private fun ChatTopBar(
     showMenuButton: Boolean,
     activeChannel: Channel?,
     dmPeer: UserProfile?,
+    dmPeerPresence: ResolvedPresence?,
     currentUser: UserProfile?,
-    themeEmoji: String,
+    unreadNotificationCount: Int,
     onOpenDrawer: () -> Unit,
+    onOpenSearch: () -> Unit,
+    onOpenNotifications: () -> Unit,
     onOpenArcade: () -> Unit,
     onOpenAdmin: () -> Unit,
-    onCycleTheme: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val palette = LocalCampusPalette.current
@@ -629,7 +735,7 @@ private fun ChatTopBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                    .padding(horizontal = 6.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (showMenuButton) {
@@ -675,7 +781,8 @@ private fun ChatTopBar(
                     Text(
                         text = when {
                             activeChannel != null -> activeChannel.topic
-                            dmPeer != null -> "${dmPeer.parsedStatus.label} • Direct Message"
+                            dmPeer != null && dmPeerPresence != null -> formatPresenceSubtitle(dmPeerPresence)
+                            dmPeer != null -> "Direct Message"
                             else -> ""
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -683,6 +790,36 @@ private fun ChatTopBar(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+
+                IconButton(
+                    onClick = onOpenSearch,
+                    modifier = Modifier.testTag("topbar_search_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = "Search rooms and messages"
+                    )
+                }
+
+                IconButton(
+                    onClick = onOpenNotifications,
+                    modifier = Modifier.testTag("topbar_notifications_button")
+                ) {
+                    BadgedBox(
+                        badge = {
+                            if (unreadNotificationCount > 0) {
+                                Badge {
+                                    Text(unreadNotificationCount.coerceAtMost(99).toString())
+                                }
+                            }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Notifications,
+                            contentDescription = "Open notification center"
+                        )
+                    }
                 }
 
                 IconButton(
@@ -707,13 +844,6 @@ private fun ChatTopBar(
                             tint = MaterialTheme.colorScheme.tertiary
                         )
                     }
-                }
-
-                IconButton(
-                    onClick = onCycleTheme,
-                    modifier = Modifier.testTag("topbar_theme_button")
-                ) {
-                    Text(text = themeEmoji, fontSize = 18.sp)
                 }
 
                 IconButton(
@@ -819,9 +949,11 @@ private fun EmptyRoomPlaceholder(
 private fun ChatMessageCard(
     message: ChatMessage,
     currentUser: UserProfile?,
+    senderPresenceState: PresenceState?,
     palette: com.example.ui.theme.CampusPalette,
     onToggleReaction: (String) -> Unit,
     onOpenActions: () -> Unit,
+    onReplyQuoteClick: (String) -> Unit,
     onImageClick: (String) -> Unit,
     onAuthorClick: (String) -> Unit
 ) {
@@ -853,6 +985,7 @@ private fun ChatMessageCard(
             CampusAvatar(
                 name = message.senderName,
                 pictureUrl = message.senderPicture,
+                presenceState = senderPresenceState,
                 size = 38.dp,
                 modifier = Modifier.clickable { onAuthorClick(message.senderUid) }
             )
@@ -883,6 +1016,15 @@ private fun ChatMessageCard(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (message.editedAt != null) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "(edited)",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontStyle = FontStyle.Italic,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                     IconButton(
                         onClick = onOpenActions,
@@ -897,13 +1039,44 @@ private fun ChatMessageCard(
                     }
                 }
 
+                val quoteId = message.replyToId
+                if (!quoteId.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Surface(
+                        color = palette.surfaceCard,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                            .clickable { onReplyQuoteClick(quoteId) }
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                            Text(
+                                text = "↩ ${message.replyToSenderName ?: "Reply"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = message.replyToPreview.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
                 if (message.content.isNotBlank()) {
                     Spacer(modifier = Modifier.height(4.dp))
-                    val annotated = remember(message.content, currentUser?.name, palette) {
+                    val primaryColor = MaterialTheme.colorScheme.primary
+                    val annotated = remember(message.content, currentUser?.name, palette, primaryColor) {
                         formatChatMessageText(
                             raw = message.content,
                             currentUserName = currentUser?.name ?: "",
-                            primaryColor = Color(0xFF818CF8),
+                            primaryColor = primaryColor,
                             palette = palette
                         )
                     }
@@ -980,11 +1153,14 @@ private fun ChatMessageCard(
 private fun ChatComposerSection(
     composerText: String,
     stagedPhoto: String?,
+    replyTarget: ChatMessage?,
+    editingMessage: ChatMessage?,
     placeholder: String,
     isDisabled: Boolean,
     disabledReason: String?,
     showEmojiPicker: Boolean,
     onToggleEmojiPicker: () -> Unit,
+    onCancelReplyOrEdit: () -> Unit,
     onTextChange: (String) -> Unit,
     onWrapFormat: (String, String) -> Unit,
     onInsertEmoji: (String) -> Unit,
@@ -994,7 +1170,7 @@ private fun ChatComposerSection(
     onSend: () -> Unit
 ) {
     val palette = LocalCampusPalette.current
-    val showSlashMenu = composerText.startsWith("/") && !composerText.contains(" ")
+    val showSlashMenu = editingMessage == null && composerText.startsWith("/") && !composerText.contains(" ")
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -1006,6 +1182,44 @@ private fun ChatComposerSection(
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             HorizontalDivider(color = palette.borderSubtle)
+
+            if (replyTarget != null || editingMessage != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.surfaceElevated)
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                        .testTag("reply_edit_banner"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = if (editingMessage != null) Icons.Rounded.Edit else Icons.AutoMirrored.Rounded.Reply,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (editingMessage != null) "Editing message"
+                            else "Replying to ${replyTarget?.senderName}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = (editingMessage?.content ?: replyTarget?.content).orEmpty()
+                                .ifBlank { "Photo attachment" },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(onClick = onCancelReplyOrEdit, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Cancel reply or edit", modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
 
             AnimatedVisibility(visible = showSlashMenu) {
                 Column(
@@ -1095,7 +1309,7 @@ private fun ChatComposerSection(
                 }
             }
 
-            if (stagedPhoto != null) {
+            if (stagedPhoto != null && editingMessage == null) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1130,7 +1344,6 @@ private fun ChatComposerSection(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
                 )
             } else {
-                // Formatting & Media Quick Row
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1155,25 +1368,27 @@ private fun ChatComposerSection(
                             else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    IconButton(
-                        onClick = onCameraClick,
-                        modifier = Modifier.testTag("composer_camera_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PhotoCamera,
-                            contentDescription = stringResource(R.string.camera_content_desc),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    IconButton(
-                        onClick = onGalleryClick,
-                        modifier = Modifier.testTag("composer_gallery_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PhotoLibrary,
-                            contentDescription = stringResource(R.string.photo_picker_content_desc),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    if (editingMessage == null) {
+                        IconButton(
+                            onClick = onCameraClick,
+                            modifier = Modifier.testTag("composer_camera_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PhotoCamera,
+                                contentDescription = stringResource(R.string.camera_content_desc),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(
+                            onClick = onGalleryClick,
+                            modifier = Modifier.testTag("composer_gallery_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PhotoLibrary,
+                                contentDescription = stringResource(R.string.photo_picker_content_desc),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
 
@@ -1206,7 +1421,7 @@ private fun ChatComposerSection(
                             .testTag("message_input")
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    val canSend = !isDisabled && (composerText.isNotBlank() || stagedPhoto != null)
+                    val canSend = !isDisabled && (composerText.isNotBlank() || (stagedPhoto != null && editingMessage == null))
                     Surface(
                         color = if (canSend) MaterialTheme.colorScheme.primary else palette.surfaceCard,
                         shape = CircleShape,

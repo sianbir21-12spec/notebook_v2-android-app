@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -31,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,11 +46,15 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.model.ActiveRoom
 import com.example.data.model.Channel
+import com.example.data.model.LastSeenRecord
+import com.example.data.model.PresenceRecord
+import com.example.data.model.PresenceState
 import com.example.data.model.UserProfile
-import com.example.data.model.UserStatus
 import com.example.data.model.buildDmRoomId
+import com.example.data.model.resolveEffectivePresence
 import com.example.ui.components.CampusAvatar
 import com.example.ui.components.RoleBadge
+import com.example.ui.components.formatPresenceSubtitle
 import com.example.ui.theme.LocalCampusPalette
 
 @Composable
@@ -55,9 +62,13 @@ fun ChatSidebar(
     currentUser: UserProfile?,
     channels: List<Channel>,
     classmates: List<UserProfile>,
+    presenceMap: Map<String, PresenceRecord>,
+    lastSeenMap: Map<String, LastSeenRecord>,
+    studyGroupFilter: String?,
     activeRoom: ActiveRoom,
     channelUnreads: Map<String, Int>,
     dmUnreads: Map<String, Int>,
+    onSelectStudyGroupFilter: (String?) -> Unit,
     onSelectChannel: (String) -> Unit,
     onSelectDmPeer: (String) -> Unit,
     onOpenArcade: () -> Unit,
@@ -67,8 +78,43 @@ fun ChatSidebar(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalCampusPalette.current
-    val otherClassmates = classmates.filter { it.uid != currentUser?.uid }
-    val onlineCount = classmates.count { it.parsedStatus != UserStatus.AWAY && !it.banned }
+
+    val studyGroups = remember(classmates) {
+        classmates.mapNotNull { it.studyGroup.trim().takeIf { g -> g.isNotBlank() } }
+            .distinct()
+            .sorted()
+    }
+
+    val resolvedByUid = remember(classmates, presenceMap, lastSeenMap) {
+        classmates.associate { mate ->
+            mate.uid to resolveEffectivePresence(
+                presence = presenceMap[mate.uid],
+                lastSeen = lastSeenMap[mate.uid],
+                legacyProfile = mate
+            )
+        }
+    }
+
+    val otherClassmates = remember(classmates, currentUser?.uid, studyGroupFilter, resolvedByUid) {
+        classmates
+            .filter { it.uid != currentUser?.uid }
+            .filter { studyGroupFilter == null || it.studyGroup.equals(studyGroupFilter, ignoreCase = true) }
+            .sortedWith(
+                compareBy<UserProfile> {
+                    when (resolvedByUid[it.uid]?.state ?: PresenceState.OFFLINE) {
+                        PresenceState.ONLINE -> 0
+                        PresenceState.INACTIVE -> 1
+                        PresenceState.AWAY -> 2
+                        PresenceState.OFFLINE -> 3
+                    }
+                }.thenBy { it.name.lowercase() }
+            )
+    }
+
+    val onlineCount = classmates.count { mate ->
+        val state = resolvedByUid[mate.uid]?.state ?: PresenceState.OFFLINE
+        !mate.banned && (state == PresenceState.ONLINE || state == PresenceState.INACTIVE)
+    }
 
     Column(
         modifier = modifier
@@ -77,7 +123,6 @@ fun ChatSidebar(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Brand Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -113,7 +158,6 @@ fun ChatSidebar(
 
         HorizontalDivider(color = palette.borderSubtle)
 
-        // Campus Arcade CTA Card
         Surface(
             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f),
             shape = RoundedCornerShape(14.dp),
@@ -141,7 +185,7 @@ fun ChatSidebar(
                         color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
                     Text(
-                        text = "4 classic retro games",
+                        text = "4 classic games • Global Top 10",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -231,14 +275,43 @@ fun ChatSidebar(
                     text = "${stringResource(R.string.classmates_header).uppercase()} (${otherClassmates.size})",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
                 )
+            }
+
+            if (studyGroups.isNotEmpty()) {
+                item {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                    ) {
+                        item {
+                            FilterChip(
+                                selected = studyGroupFilter == null,
+                                onClick = { onSelectStudyGroupFilter(null) },
+                                label = { Text("All") }
+                            )
+                        }
+                        items(studyGroups) { grp ->
+                            FilterChip(
+                                selected = studyGroupFilter.equals(grp, ignoreCase = true),
+                                onClick = {
+                                    onSelectStudyGroupFilter(
+                                        if (studyGroupFilter.equals(grp, ignoreCase = true)) null else grp
+                                    )
+                                },
+                                label = { Text(grp) }
+                            )
+                        }
+                    }
+                }
             }
 
             if (otherClassmates.isEmpty()) {
                 item {
                     Text(
-                        text = "No other classmates online yet.",
+                        text = if (studyGroupFilter != null) "No classmates in '$studyGroupFilter'."
+                        else "No other classmates registered yet.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
@@ -249,6 +322,7 @@ fun ChatSidebar(
                     val dmId = currentUser?.uid?.let { buildDmRoomId(it, peer.uid) } ?: ""
                     val selected = activeRoom is ActiveRoom.DirectMessageRoom && activeRoom.peerUid == peer.uid
                     val unread = dmUnreads[dmId] ?: 0
+                    val resolved = resolvedByUid[peer.uid]
                     Surface(
                         color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
                         else androidx.compose.ui.graphics.Color.Transparent,
@@ -266,7 +340,7 @@ fun ChatSidebar(
                             CampusAvatar(
                                 name = peer.name,
                                 pictureUrl = peer.picture,
-                                status = peer.parsedStatus,
+                                presenceState = resolved?.state ?: PresenceState.OFFLINE,
                                 size = 34.dp
                             )
                             Spacer(modifier = Modifier.width(10.dp))
@@ -286,10 +360,22 @@ fun ChatSidebar(
                                         RoleBadge(role = peer.parsedRole)
                                     }
                                 }
+                                val subtitle = when {
+                                    peer.banned -> "Suspended"
+                                    peer.muted -> "Muted"
+                                    resolved != null -> buildString {
+                                        append(formatPresenceSubtitle(resolved))
+                                        val classTag = peer.studyGroup.ifBlank { peer.major }
+                                        if (classTag.isNotBlank()) append(" • $classTag")
+                                    }
+                                    else -> peer.parsedStatus.label
+                                }
                                 Text(
-                                    text = if (peer.banned) "Suspended" else if (peer.muted) "Muted" else peer.parsedStatus.label,
+                                    text = subtitle,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             if (unread > 0) {
@@ -308,8 +394,8 @@ fun ChatSidebar(
 
         HorizontalDivider(color = palette.borderSubtle)
 
-        // Current User Profile Footer
         if (currentUser != null) {
+            val myPresence = resolvedByUid[currentUser.uid]
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -321,7 +407,7 @@ fun ChatSidebar(
                 CampusAvatar(
                     name = currentUser.name,
                     pictureUrl = currentUser.picture,
-                    status = currentUser.parsedStatus,
+                    presenceState = myPresence?.state ?: PresenceState.ONLINE,
                     size = 40.dp
                 )
                 Spacer(modifier = Modifier.width(10.dp))
@@ -341,9 +427,11 @@ fun ChatSidebar(
                         }
                     }
                     Text(
-                        text = "${currentUser.parsedStatus.label} • Tap to edit",
+                        text = "${myPresence?.let { formatPresenceSubtitle(it) } ?: "Online"} • Tap to edit",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 IconButton(

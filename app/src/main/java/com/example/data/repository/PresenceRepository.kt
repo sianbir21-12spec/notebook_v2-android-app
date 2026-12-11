@@ -1,0 +1,404 @@
+package com.example.data.repository
+
+import android.content.Context
+import android.util.Log
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import com.example.data.firestore.OperationType
+import com.example.data.firestore.handleFirestoreError
+import com.example.data.model.CAMPUS_SCOPE_DEFAULT
+import com.example.data.model.INACTIVE_IDLE_THRESHOLD_MS
+import com.example.data.model.LastSeenRecord
+import com.example.data.model.PresenceConnection
+import com.example.data.model.PresenceRecord
+import com.example.data.model.PresenceState
+import com.example.data.model.STALE_CONNECTION_THRESHOLD_MS
+import com.example.data.model.UserAvailability
+import com.example.data.model.UserPrivacyPreferences
+import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import com.google.firebase.database.DataSnapshot
+import com.google.firebase.database.DatabaseError
+import com.google.firebase.database.FirebaseDatabase
+import com.google.firebase.database.ServerValue
+import com.google.firebase.database.ValueEventListener
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.snapshots
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.tasks.await
+
+object PresenceAggregator {
+    fun computeAggregateState(
+        connections: List<PresenceConnection>,
+        isHidden: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): Pair<PresenceState, Int> {
+        if (isHidden) return PresenceState.OFFLINE to 0
+        val active = connections.filter { conn ->
+            val hbMs = conn.lastHeartbeatAt?.toDate()?.time ?: nowMs
+            (nowMs - hbMs) <= STALE_CONNECTION_THRESHOLD_MS
+        }
+        if (active.isEmpty()) return PresenceState.OFFLINE to 0
+        val rank = active.minOf { conn ->
+            when (PresenceState.fromRaw(conn.state)) {
+                PresenceState.ONLINE -> 0
+                PresenceState.INACTIVE -> 1
+                PresenceState.AWAY -> 2
+                PresenceState.OFFLINE -> 3
+            }
+        }
+        val state = when (rank) {
+            0 -> PresenceState.ONLINE
+            1 -> PresenceState.INACTIVE
+            2 -> PresenceState.AWAY
+            else -> PresenceState.OFFLINE
+        }
+        return state to active.size.coerceAtMost(20)
+    }
+}
+
+class PresenceLifecycleTracker : DefaultLifecycleObserver {
+    private val _isForeground = MutableStateFlow(true)
+    val isForeground: StateFlow<Boolean> = _isForeground.asStateFlow()
+
+    private val _lastInteractionMs = MutableStateFlow(System.currentTimeMillis())
+    val lastInteractionMs: StateFlow<Long> = _lastInteractionMs.asStateFlow()
+
+    fun recordUserInteraction(nowMs: Long = System.currentTimeMillis()) {
+        _lastInteractionMs.value = nowMs
+    }
+
+    fun computeDeviceState(nowMs: Long = System.currentTimeMillis()): PresenceState {
+        if (!_isForeground.value) return PresenceState.AWAY
+        return if ((nowMs - _lastInteractionMs.value) >= INACTIVE_IDLE_THRESHOLD_MS) {
+            PresenceState.INACTIVE
+        } else {
+            PresenceState.ONLINE
+        }
+    }
+
+    override fun onStart(owner: LifecycleOwner) {
+        _isForeground.value = true
+        _lastInteractionMs.value = System.currentTimeMillis()
+    }
+
+    override fun onStop(owner: LifecycleOwner) {
+        _isForeground.value = false
+    }
+}
+
+class PresenceRepository(
+    private val db: FirebaseFirestore,
+    private val appContext: Context,
+    private val auth: FirebaseAuth = Firebase.auth
+) {
+    private companion object {
+        const val TAG = "PresenceRepo"
+    }
+
+    private var rtdbListener: ValueEventListener? = null
+    private var rtdbConnectedRefPath: String? = null
+
+    fun isRtdbConfigured(): Boolean {
+        val optionsUrl = try {
+            FirebaseApp.getInstance().options.databaseUrl
+        } catch (_: Exception) {
+            null
+        }
+        if (!optionsUrl.isNullOrBlank()) return true
+        val resId = appContext.resources.getIdentifier("firebase_database_url", "string", appContext.packageName)
+        return resId != 0 && appContext.getString(resId).isNotBlank()
+    }
+
+    fun startRtdbConnectionTracking(uid: String, sessionId: String, initialState: PresenceState) {
+        if (!isRtdbConfigured()) {
+            Log.i(TAG, "RTDB databaseUrl not provisioned; using Firestore multi-device connection leases.")
+            return
+        }
+        try {
+            val rtdb = FirebaseDatabase.getInstance()
+            val connRef = rtdb.getReference("status/$uid/connections/$sessionId")
+            val connectedRef = rtdb.getReference(".info/connected")
+            stopRtdbConnectionTracking(uid, sessionId)
+
+            val listener = object : ValueEventListener {
+                override fun onDataChange(snapshot: DataSnapshot) {
+                    val connected = snapshot.getValue(Boolean::class.java) ?: false
+                    if (connected) {
+                        connRef.onDisconnect().removeValue()
+                        connRef.setValue(
+                            mapOf(
+                                "state" to initialState.raw,
+                                "platform" to "android",
+                                "updatedAt" to ServerValue.TIMESTAMP
+                            )
+                        )
+                    }
+                }
+
+                override fun onCancelled(error: DatabaseError) {
+                    Log.w(TAG, "RTDB .info/connected cancelled: ${error.message}")
+                }
+            }
+            rtdbListener = listener
+            rtdbConnectedRefPath = ".info/connected"
+            connectedRef.addValueEventListener(listener)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to start RTDB presence tracking cleanly: ${e.message}")
+        }
+    }
+
+    fun updateRtdbConnectionState(uid: String, sessionId: String, state: PresenceState) {
+        if (!isRtdbConfigured()) return
+        try {
+            FirebaseDatabase.getInstance()
+                .getReference("status/$uid/connections/$sessionId")
+                .updateChildren(
+                    mapOf(
+                        "state" to state.raw,
+                        "updatedAt" to ServerValue.TIMESTAMP
+                    )
+                )
+        } catch (_: Exception) {
+        }
+    }
+
+    fun stopRtdbConnectionTracking(uid: String, sessionId: String) {
+        if (!isRtdbConfigured()) return
+        try {
+            val rtdb = FirebaseDatabase.getInstance()
+            rtdbListener?.let { listener ->
+                rtdb.getReference(rtdbConnectedRefPath ?: ".info/connected").removeEventListener(listener)
+            }
+            rtdbListener = null
+            rtdb.getReference("status/$uid/connections/$sessionId").removeValue()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun observePrivacyPreferences(uid: String): Flow<UserPrivacyPreferences> = flow {
+        val docRef = db.collection("users").document(uid).collection("private").document("preferences")
+        emitAll(
+            docRef.snapshots()
+                .map { snap ->
+                    if (!snap.exists()) UserPrivacyPreferences(uid = uid)
+                    else snap.toObject(UserPrivacyPreferences::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        ?: UserPrivacyPreferences(uid = uid)
+                }
+                .catch { error ->
+                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                    if (fe == null && error is CancellationException) throw error
+                    emit(UserPrivacyPreferences(uid = uid))
+                }
+        )
+    }
+
+    suspend fun savePrivacyPreferences(uid: String, prefs: UserPrivacyPreferences): Result<Unit> {
+        val path = "users/$uid/private/preferences"
+        return try {
+            if (auth.currentUser?.uid != uid) return Result.failure(IllegalStateException("Not signed in"))
+            val ref = db.collection("users").document(uid).collection("private").document("preferences")
+            val snap = ref.get().await()
+            if (!snap.exists()) {
+                ref.set(
+                    mapOf(
+                        "uid" to uid,
+                        "showOnlineStatus" to prefs.showOnlineStatus,
+                        "showLastSeen" to prefs.showLastSeen,
+                        "allowDmFromClassmates" to prefs.allowDmFromClassmates,
+                        "notifyInactiveChannels" to prefs.notifyInactiveChannels,
+                        "notifyDirectMessages" to prefs.notifyDirectMessages,
+                        "notifyBroadcasts" to prefs.notifyBroadcasts,
+                        "notifyArcade" to prefs.notifyArcade,
+                        "notifySecurity" to prefs.notifySecurity,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                ref.update(
+                    mapOf(
+                        "showOnlineStatus" to prefs.showOnlineStatus,
+                        "showLastSeen" to prefs.showLastSeen,
+                        "allowDmFromClassmates" to prefs.allowDmFromClassmates,
+                        "notifyInactiveChannels" to prefs.notifyInactiveChannels,
+                        "notifyDirectMessages" to prefs.notifyDirectMessages,
+                        "notifyBroadcasts" to prefs.notifyBroadcasts,
+                        "notifyArcade" to prefs.notifyArcade,
+                        "notifySecurity" to prefs.notifySecurity,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun publishDevicePresence(
+        uid: String,
+        sessionId: String,
+        deviceState: PresenceState,
+        availability: UserAvailability,
+        privacy: UserPrivacyPreferences
+    ): Result<Unit> {
+        val path = "presence/$uid"
+        return try {
+            if (auth.currentUser?.uid != uid) return Result.success(Unit)
+            val presenceRef = db.collection("presence").document(uid)
+            val connRef = presenceRef.collection("connections").document(sessionId)
+
+            if (deviceState != PresenceState.OFFLINE) {
+                connRef.set(
+                    mapOf(
+                        "sessionId" to sessionId,
+                        "uid" to uid,
+                        "state" to deviceState.raw,
+                        "lastHeartbeatAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                try {
+                    connRef.delete().await()
+                } catch (_: Exception) {
+                }
+            }
+
+            val allConns = presenceRef.collection("connections").get().await()
+                .toObjects(PresenceConnection::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            val isHidden = !privacy.showOnlineStatus
+            val (aggState, count) = PresenceAggregator.computeAggregateState(allConns, isHidden)
+            val visibility = if (isHidden) "hidden" else "campus"
+
+            val snap = presenceRef.get().await()
+            if (!snap.exists()) {
+                presenceRef.set(
+                    mapOf(
+                        "uid" to uid,
+                        "campusScope" to CAMPUS_SCOPE_DEFAULT,
+                        "state" to aggState.raw,
+                        "availability" to availability.raw,
+                        "visibility" to visibility,
+                        "activeConnectionCount" to count,
+                        "sessionId" to sessionId,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                presenceRef.update(
+                    mapOf(
+                        "state" to aggState.raw,
+                        "availability" to availability.raw,
+                        "visibility" to visibility,
+                        "activeConnectionCount" to count,
+                        "sessionId" to sessionId,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+
+            // Physically separate /last_seen/{uid} respecting showLastSeen
+            val lastSeenRef = db.collection("last_seen").document(uid)
+            val lastSeenSnap = lastSeenRef.get().await()
+            if (privacy.showLastSeen && privacy.showOnlineStatus) {
+                if (!lastSeenSnap.exists()) {
+                    lastSeenRef.set(
+                        mapOf(
+                            "uid" to uid,
+                            "campusScope" to CAMPUS_SCOPE_DEFAULT,
+                            "visibleToCampus" to true,
+                            "lastActiveAt" to FieldValue.serverTimestamp(),
+                            "sessionId" to sessionId,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                } else {
+                    lastSeenRef.update(
+                        mapOf(
+                            "visibleToCampus" to true,
+                            "lastActiveAt" to FieldValue.serverTimestamp(),
+                            "sessionId" to sessionId,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                }
+            } else if (lastSeenSnap.exists()) {
+                lastSeenRef.update(
+                    mapOf(
+                        "visibleToCampus" to false,
+                        "sessionId" to sessionId,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+
+            updateRtdbConnectionState(uid, sessionId, deviceState)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    fun observeCampusPresence(): Flow<Map<String, PresenceRecord>> = flow {
+        val uid = auth.currentUser?.uid ?: return@flow
+        val path = "presence"
+        emitAll(
+            db.collection(path)
+                .whereEqualTo("campusScope", CAMPUS_SCOPE_DEFAULT)
+                .whereEqualTo("visibility", "campus")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(PresenceRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .associateBy { it.uid }
+                }
+                .catch { error ->
+                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                    if (fe == null && error is CancellationException) throw error
+                    if (fe != null && auth.currentUser?.uid == uid) handleFirestoreError(fe, OperationType.LIST, path)
+                    emit(emptyMap())
+                }
+        )
+    }
+
+    fun observeCampusLastSeen(): Flow<Map<String, LastSeenRecord>> = flow {
+        val uid = auth.currentUser?.uid ?: return@flow
+        val path = "last_seen"
+        emitAll(
+            db.collection(path)
+                .whereEqualTo("campusScope", CAMPUS_SCOPE_DEFAULT)
+                .whereEqualTo("visibleToCampus", true)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(LastSeenRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .associateBy { it.uid }
+                }
+                .catch { error ->
+                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                    if (fe == null && error is CancellationException) throw error
+                    if (fe != null && auth.currentUser?.uid == uid) handleFirestoreError(fe, OperationType.LIST, path)
+                    emit(emptyMap())
+                }
+        )
+    }
+}

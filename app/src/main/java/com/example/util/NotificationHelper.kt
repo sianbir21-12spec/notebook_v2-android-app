@@ -3,32 +3,68 @@ package com.example.util
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.example.MainActivity
 import com.example.R
+import com.example.data.model.NotificationCategory
+import com.example.data.preferences.NotificationPreferences
 
 object NotificationHelper {
-    private const val CHANNEL_ID = "campus_connect_messages"
+    const val EXTRA_DEEP_LINK_TYPE = "extra_deep_link_type"
+    const val EXTRA_DEEP_LINK_ROOM_ID = "extra_deep_link_room_id"
 
-    fun ensureChannel(context: Context) {
+    private const val CHANNEL_MESSAGES = "campus_connect_messages"
+    private const val CHANNEL_DMS = "campus_connect_dms"
+    private const val CHANNEL_BROADCASTS = "campus_connect_broadcasts"
+    private const val CHANNEL_ARCADE = "campus_connect_arcade"
+    private const val CHANNEL_SECURITY = "campus_connect_security"
+
+    fun channelIdFor(category: NotificationCategory): String = when (category) {
+        NotificationCategory.MESSAGE -> CHANNEL_MESSAGES
+        NotificationCategory.DM -> CHANNEL_DMS
+        NotificationCategory.BROADCAST -> CHANNEL_BROADCASTS
+        NotificationCategory.ARCADE -> CHANNEL_ARCADE
+        NotificationCategory.SECURITY -> CHANNEL_SECURITY
+    }
+
+    fun shouldNotifyCategory(prefs: NotificationPreferences, category: NotificationCategory): Boolean = when (category) {
+        NotificationCategory.MESSAGE -> prefs.notifyInactiveChannels
+        NotificationCategory.DM -> prefs.notifyDirectMessages
+        NotificationCategory.BROADCAST -> prefs.notifyBroadcasts
+        NotificationCategory.ARCADE -> prefs.notifyArcade
+        NotificationCategory.SECURITY -> prefs.notifySecurity
+    }
+
+    fun ensureChannels(context: Context) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             ?: return
-        val existing = manager.getNotificationChannel(CHANNEL_ID)
-        if (existing == null) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Campus Messages",
-                NotificationManager.IMPORTANCE_DEFAULT
-            ).apply {
-                description = "Alerts for new messages in channels and direct messages"
+        val specs = listOf(
+            Triple(CHANNEL_MESSAGES, "Channel Messages", NotificationManager.IMPORTANCE_DEFAULT),
+            Triple(CHANNEL_DMS, "Direct Messages", NotificationManager.IMPORTANCE_HIGH),
+            Triple(CHANNEL_BROADCASTS, "Campus Broadcasts", NotificationManager.IMPORTANCE_HIGH),
+            Triple(CHANNEL_ARCADE, "Campus Arcade", NotificationManager.IMPORTANCE_LOW),
+            Triple(CHANNEL_SECURITY, "Account & Session Security", NotificationManager.IMPORTANCE_HIGH)
+        )
+        for ((id, name, importance) in specs) {
+            if (manager.getNotificationChannel(id) == null) {
+                manager.createNotificationChannel(
+                    NotificationChannel(id, name, importance).apply {
+                        description = "CampusConnect $name notifications"
+                    }
+                )
             }
-            manager.createNotificationChannel(channel)
         }
     }
+
+    // Backwards-compatible alias
+    fun ensureChannel(context: Context) = ensureChannels(context)
 
     fun hasNotificationPermission(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -41,14 +77,45 @@ object NotificationHelper {
         }
     }
 
-    fun postLocalAlert(context: Context, title: String, body: String, notificationId: Int = 1001) {
+    fun postLocalAlert(
+        context: Context,
+        title: String,
+        body: String,
+        notificationId: Int = 1001,
+        category: NotificationCategory = NotificationCategory.MESSAGE,
+        deepLinkType: String = "channel",
+        deepLinkRoomId: String = "general"
+    ) {
         if (!hasNotificationPermission(context)) return
-        ensureChannel(context)
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+        ensureChannels(context)
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_DEEP_LINK_TYPE, deepLinkType)
+            putExtra(EXTRA_DEEP_LINK_ROOM_ID, deepLinkRoomId)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            notificationId,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val channelId = channelIdFor(category)
+        val priority = when (category) {
+            NotificationCategory.DM,
+            NotificationCategory.BROADCAST,
+            NotificationCategory.SECURITY -> NotificationCompat.PRIORITY_HIGH
+            NotificationCategory.ARCADE -> NotificationCompat.PRIORITY_LOW
+            NotificationCategory.MESSAGE -> NotificationCompat.PRIORITY_DEFAULT
+        }
+
+        val notification = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.mipmap.ic_launcher_round)
             .setContentTitle(title)
             .setContentText(body)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(priority)
+            .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .build()
         try {

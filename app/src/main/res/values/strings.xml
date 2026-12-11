@@ -9,8 +9,8 @@
     <string name="classmates_header">Classmates</string>
     <string name="campus_arcade_title">Campus Arcade</string>
     <string name="admin_console_title">Campus Moderation</string>
-    <string name="settings_title">Appearance &amp; Alerts</string>
-    <string name="profile_title">Edit Profile</string>
+    <string name="settings_title">Appearance, Alerts &amp; Security</string>
+    <string name="profile_title">Profile &amp; Privacy</string>
     <string name="channel_locked_notice">Channel is locked by staff. Read-only mode.</string>
     <string name="muted_notice">You are currently muted by campus staff.</string>
     <string name="banned_notice">Your account is suspended from CampusConnect.</string>
@@ -22,6 +22,6 @@
     <string name="emoji_content_desc">Open emoji picker</string>
     <string name="arcade_content_desc">Open Campus Arcade</string>
     <string name="admin_content_desc">Open Campus Moderation Console</string>
-    <string name="settings_content_desc">Open theme and notification settings</string>
+    <string name="settings_content_desc">Open theme, security, and notification settings</string>
     <string name="drawer_content_desc">Open channels and classmates drawer</string>
 </resources>

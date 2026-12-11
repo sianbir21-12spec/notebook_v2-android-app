@@ -14,9 +14,17 @@ import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseException
+import com.google.firebase.FirebaseTooManyRequestsException
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.auth.PhoneAuthCredential
+import com.google.firebase.auth.PhoneAuthOptions
+import com.google.firebase.auth.PhoneAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -26,8 +34,39 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import java.util.concurrent.TimeUnit
 
 private const val AUTH_TAG = "Auth"
+
+object PhoneAuthValidation {
+    private val E164_REGEX = Regex("^\\+[1-9][0-9]{6,14}$")
+
+    fun formatE164(countryCode: String, nationalNumber: String): String {
+        val ccDigits = countryCode.filter { it.isDigit() }
+        val numDigits = nationalNumber.filter { it.isDigit() }
+        return if (ccDigits.isEmpty() || numDigits.isEmpty()) "" else "+$ccDigits$numDigits"
+    }
+
+    fun isValidE164(phone: String): Boolean = E164_REGEX.matches(phone.trim())
+
+    fun isValidOtpCode(code: String): Boolean = code.length == 6 && code.all { it.isDigit() }
+}
+
+sealed interface PhoneOtpSendResult {
+    data class CodeSent(
+        val verificationId: String,
+        val resendToken: PhoneAuthProvider.ForceResendingToken
+    ) : PhoneOtpSendResult
+
+    data class AutoVerified(val credential: PhoneAuthCredential) : PhoneOtpSendResult
+    data class Error(val message: String, val isConsoleConfigHint: Boolean = false) : PhoneOtpSendResult
+}
+
+sealed interface PhoneCredentialOutcome {
+    data class Success(val uid: String, val phoneNumber: String) : PhoneCredentialOutcome
+    data class AccountConflict(val message: String) : PhoneCredentialOutcome
+    data class Error(val message: String) : PhoneCredentialOutcome
+}
 
 fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
     val listener = FirebaseAuth.AuthStateListener { auth ->
@@ -35,6 +74,100 @@ fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
     }
     addAuthStateListener(listener)
     awaitClose { removeAuthStateListener(listener) }
+}
+
+fun sendPhoneOtp(
+    activity: Activity,
+    e164Phone: String,
+    resendToken: PhoneAuthProvider.ForceResendingToken? = null,
+    onResult: (PhoneOtpSendResult) -> Unit
+) {
+    if (!PhoneAuthValidation.isValidE164(e164Phone)) {
+        onResult(PhoneOtpSendResult.Error("Enter a valid E.164 phone number (e.g. +15551234567)."))
+        return
+    }
+    val callbacks = object : PhoneAuthProvider.OnVerificationStateChangedCallbacks() {
+        override fun onVerificationCompleted(credential: PhoneAuthCredential) {
+            onResult(PhoneOtpSendResult.AutoVerified(credential))
+        }
+
+        override fun onVerificationFailed(e: FirebaseException) {
+            Log.w(AUTH_TAG, "Phone OTP verification failed", e)
+            val msg = when (e) {
+                is FirebaseAuthInvalidCredentialsException ->
+                    "Invalid phone number or Firebase Phone Auth configuration error: ${e.localizedMessage ?: ""}"
+                is FirebaseTooManyRequestsException ->
+                    "SMS quota exceeded for this device/number. Please wait before retrying."
+                else -> e.localizedMessage ?: "Phone verification failed."
+            }
+            val configHint = msg.contains("OPERATION_NOT_ALLOWED", ignoreCase = true) ||
+                msg.contains("app-not-authorized", ignoreCase = true) ||
+                msg.contains("reCAPTCHA", ignoreCase = true) ||
+                msg.contains("missing", ignoreCase = true)
+            onResult(PhoneOtpSendResult.Error(msg, isConsoleConfigHint = configHint))
+        }
+
+        override fun onCodeSent(
+            verificationId: String,
+            token: PhoneAuthProvider.ForceResendingToken
+        ) {
+            onResult(PhoneOtpSendResult.CodeSent(verificationId, token))
+        }
+    }
+
+    val builder = PhoneAuthOptions.newBuilder(Firebase.auth)
+        .setPhoneNumber(e164Phone)
+        .setTimeout(60L, TimeUnit.SECONDS)
+        .setActivity(activity)
+        .setCallbacks(callbacks)
+    if (resendToken != null) {
+        builder.setForceResendingToken(resendToken)
+    }
+    PhoneAuthProvider.verifyPhoneNumber(builder.build())
+}
+
+suspend fun completePhoneSignIn(credential: PhoneAuthCredential): PhoneCredentialOutcome {
+    return try {
+        val res = Firebase.auth.signInWithCredential(credential).await()
+        val user = res.user ?: return PhoneCredentialOutcome.Error("Sign-in succeeded without user record.")
+        PhoneCredentialOutcome.Success(user.uid, user.phoneNumber.orEmpty())
+    } catch (e: FirebaseAuthUserCollisionException) {
+        PhoneCredentialOutcome.AccountConflict(
+            "This phone number is already associated with another CampusConnect account. Sign in with your original method instead."
+        )
+    } catch (e: FirebaseAuthInvalidCredentialsException) {
+        PhoneCredentialOutcome.Error("Invalid or expired 6-digit verification code.")
+    } catch (e: FirebaseAuthException) {
+        PhoneCredentialOutcome.Error(e.localizedMessage ?: "Phone sign-in failed.")
+    } catch (e: Exception) {
+        PhoneCredentialOutcome.Error(e.localizedMessage ?: "Phone sign-in failed.")
+    }
+}
+
+suspend fun linkPhoneCredentialToCurrentUser(credential: PhoneAuthCredential): PhoneCredentialOutcome {
+    val currentUser = Firebase.auth.currentUser
+        ?: return PhoneCredentialOutcome.Error("You must be signed in to link a phone number.")
+    val expectedUid = currentUser.uid
+    return try {
+        val res = currentUser.linkWithCredential(credential).await()
+        val updated = res.user ?: currentUser
+        PhoneCredentialOutcome.Success(updated.uid.ifBlank { expectedUid }, updated.phoneNumber.orEmpty())
+    } catch (e: FirebaseAuthUserCollisionException) {
+        // Never auto-merge accounts on collision; keep original Google UID untouched.
+        PhoneCredentialOutcome.AccountConflict(
+            "Phone number already belongs to a different account. Your Google account was kept unchanged to protect your data."
+        )
+    } catch (e: FirebaseAuthInvalidCredentialsException) {
+        PhoneCredentialOutcome.Error("Invalid or expired 6-digit verification code.")
+    } catch (e: FirebaseAuthException) {
+        if (e.errorCode == "ERROR_PROVIDER_ALREADY_LINKED") {
+            PhoneCredentialOutcome.AccountConflict("A phone number is already linked to this account.")
+        } else {
+            PhoneCredentialOutcome.Error(e.localizedMessage ?: "Could not link phone number.")
+        }
+    } catch (e: Exception) {
+        PhoneCredentialOutcome.Error(e.localizedMessage ?: "Could not link phone number.")
+    }
 }
 
 fun attemptAutoSignIn(

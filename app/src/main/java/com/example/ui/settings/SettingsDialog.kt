@@ -17,16 +17,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -41,10 +46,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.example.R
+import com.example.data.preferences.AppLockState
 import com.example.data.preferences.NotificationPreferences
+import com.example.ui.theme.CampusBrightnessMode
 import com.example.ui.theme.CampusThemeMode
 import com.example.ui.theme.LocalCampusPalette
 import com.example.util.NotificationHelper
@@ -52,14 +61,22 @@ import com.example.util.NotificationHelper
 @Composable
 fun SettingsDialog(
     currentTheme: CampusThemeMode,
+    currentBrightness: CampusBrightnessMode,
     notificationPrefs: NotificationPreferences,
+    appLockState: AppLockState,
     onSelectTheme: (CampusThemeMode) -> Unit,
+    onSelectBrightness: (CampusBrightnessMode) -> Unit,
     onUpdateNotificationPrefs: (NotificationPreferences) -> Unit,
+    onConfigureAppLock: (pin: String, biometricEnabled: Boolean) -> Unit,
+    onDisableAppLock: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val palette = LocalCampusPalette.current
     var hasNotifPermission by remember { mutableStateOf(NotificationHelper.hasNotificationPermission(context)) }
+    var showPinSetup by remember { mutableStateOf(false) }
+    var pinDraft by remember { mutableStateOf("") }
+    var bioEnabledDraft by remember(appLockState.biometricEnabled) { mutableStateOf(appLockState.biometricEnabled) }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -101,7 +118,30 @@ fun SettingsDialog(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Appearance Mode",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    CampusBrightnessMode.entries.forEach { bMode ->
+                        FilterChip(
+                            selected = bMode == currentBrightness,
+                            onClick = { onSelectBrightness(bMode) },
+                            label = { Text(bMode.label) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("brightness_option_${bMode.key}")
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
                 Text(
                     text = "Color Theme",
                     style = MaterialTheme.typography.labelMedium,
@@ -132,7 +172,10 @@ fun SettingsDialog(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
                                 Text(text = mode.emoji, style = MaterialTheme.typography.titleLarge)
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column {
@@ -159,67 +202,125 @@ fun SettingsDialog(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(18.dp))
+                Spacer(modifier = Modifier.height(16.dp))
+                HorizontalDivider(color = palette.borderSubtle)
+                Spacer(modifier = Modifier.height(14.dp))
+
                 Text(
-                    text = "Local Notification Alerts",
+                    text = "App Lock & Biometrics",
                     style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (appLockState.enabled) "Protected with PBKDF2 PIN + Keystore"
+                    else "Require a 4–6 digit PIN or biometrics when opening CampusConnect",
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.height(8.dp))
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Inactive Channel Alerts", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Notify when messages arrive in other channels",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = notificationPrefs.notifyInactiveChannels,
-                        onCheckedChange = {
-                            onUpdateNotificationPrefs(notificationPrefs.copy(notifyInactiveChannels = it))
-                        }
+                if (showPinSetup) {
+                    OutlinedTextField(
+                        value = pinDraft,
+                        onValueChange = { input -> pinDraft = input.filter { it.isDigit() }.take(6) },
+                        label = { Text("Enter 4–6 Digit PIN") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("applock_setup_pin_input")
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Allow Biometric Unlock", style = MaterialTheme.typography.bodyMedium)
+                        Switch(checked = bioEnabledDraft, onCheckedChange = { bioEnabledDraft = it })
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                showPinSetup = false
+                                pinDraft = ""
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Cancel") }
+                        Button(
+                            onClick = {
+                                onConfigureAppLock(pinDraft, bioEnabledDraft)
+                                showPinSetup = false
+                                pinDraft = ""
+                            },
+                            enabled = pinDraft.length in 4..6,
+                            modifier = Modifier.weight(1f).testTag("save_applock_pin_button")
+                        ) { Text("Save PIN") }
+                    }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { showPinSetup = true },
+                            modifier = Modifier.weight(1f).testTag("configure_applock_button")
+                        ) {
+                            Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (appLockState.enabled) "Change PIN" else "Enable App Lock")
+                        }
+                        if (appLockState.enabled) {
+                            OutlinedButton(onClick = onDisableAppLock) {
+                                Text("Disable", color = palette.dangerRose)
+                            }
+                        }
+                    }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Direct Message Alerts", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Highlight private DM activity",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = notificationPrefs.notifyDirectMessages,
-                        onCheckedChange = {
-                            onUpdateNotificationPrefs(notificationPrefs.copy(notifyDirectMessages = it))
-                        }
-                    )
-                }
-
+                Spacer(modifier = Modifier.height(16.dp))
+                HorizontalDivider(color = palette.borderSubtle)
                 Spacer(modifier = Modifier.height(14.dp))
+
+                Text(
+                    text = "Categorized Notification Alerts",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+
+                NotifToggleRow(
+                    title = "Inactive Channel Alerts",
+                    subtitle = "Messages in other channels",
+                    checked = notificationPrefs.notifyInactiveChannels
+                ) { onUpdateNotificationPrefs(notificationPrefs.copy(notifyInactiveChannels = it)) }
+
+                NotifToggleRow(
+                    title = "Direct Message Alerts",
+                    subtitle = "Private classmate messages",
+                    checked = notificationPrefs.notifyDirectMessages
+                ) { onUpdateNotificationPrefs(notificationPrefs.copy(notifyDirectMessages = it)) }
+
+                NotifToggleRow(
+                    title = "Campus Broadcasts",
+                    subtitle = "Announcements from campus staff",
+                    checked = notificationPrefs.notifyBroadcasts
+                ) { onUpdateNotificationPrefs(notificationPrefs.copy(notifyBroadcasts = it)) }
+
+                NotifToggleRow(
+                    title = "Arcade Records",
+                    subtitle = "Classic game high-score alerts",
+                    checked = notificationPrefs.notifyArcade
+                ) { onUpdateNotificationPrefs(notificationPrefs.copy(notifyArcade = it)) }
+
+                NotifToggleRow(
+                    title = "Security Alerts",
+                    subtitle = "Phone linking & session changes",
+                    checked = notificationPrefs.notifySecurity
+                ) { onUpdateNotificationPrefs(notificationPrefs.copy(notifySecurity = it)) }
+
+                Spacer(modifier = Modifier.height(12.dp))
 
                 if (!hasNotifPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     Button(
                         onClick = { notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("enable_notifications_button")
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("enable_notifications_button")
                     ) {
                         Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
@@ -231,13 +332,10 @@ fun SettingsDialog(
                             NotificationHelper.postLocalAlert(
                                 context = context,
                                 title = "CampusConnect Test Alert",
-                                body = "Notifications are working smoothly!"
+                                body = "Categorized notifications are working smoothly!"
                             )
                         },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("test_notification_button")
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("test_notification_button")
                     ) {
                         Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
@@ -246,5 +344,25 @@ fun SettingsDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun NotifToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }

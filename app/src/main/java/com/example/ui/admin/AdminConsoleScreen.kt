@@ -1,9 +1,7 @@
 package com.example.ui.admin
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -63,7 +62,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -72,14 +70,18 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.model.BroadcastPriority
 import com.example.data.model.Channel
+import com.example.data.model.LastSeenRecord
+import com.example.data.model.PresenceRecord
+import com.example.data.model.PresenceState
 import com.example.data.model.UiState
 import com.example.data.model.UserProfile
 import com.example.data.model.UserRole
-import com.example.data.model.UserStatus
+import com.example.data.model.resolveEffectivePresence
 import com.example.ui.chat.ChatUiEvent
 import com.example.ui.chat.ChatViewModel
 import com.example.ui.components.CampusAvatar
 import com.example.ui.components.RoleBadge
+import com.example.ui.components.formatPresenceSubtitle
 import com.example.ui.theme.LocalCampusPalette
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -93,12 +95,13 @@ fun AdminConsoleScreen(
     viewModel: ChatViewModel,
     onBackToChat: () -> Unit
 ) {
-    val palette = LocalCampusPalette.current
     val snackbarHostState = remember { SnackbarHostState() }
 
     val currentUser by viewModel.currentUserProfile.collectAsStateWithLifecycle()
     val channelsState by viewModel.channelsState.collectAsStateWithLifecycle()
     val classmatesState by viewModel.classmatesState.collectAsStateWithLifecycle()
+    val presenceMap by viewModel.presenceMap.collectAsStateWithLifecycle()
+    val lastSeenMap by viewModel.lastSeenMap.collectAsStateWithLifecycle()
     val channelMessagesMap by viewModel.channelMessagesMap.collectAsStateWithLifecycle()
     val activeBroadcast by viewModel.activeBroadcast.collectAsStateWithLifecycle()
     val auditLogsState by viewModel.auditLogsState.collectAsStateWithLifecycle()
@@ -167,6 +170,8 @@ fun AdminConsoleScreen(
             when (selectedTab) {
                 0 -> OverviewTab(
                     members = members,
+                    presenceMap = presenceMap,
+                    lastSeenMap = lastSeenMap,
                     channels = channels,
                     totalMessages = allMessages.size,
                     onToggleGlobalLock = viewModel::adminToggleGlobalLockdown,
@@ -176,6 +181,8 @@ fun AdminConsoleScreen(
                 1 -> MembersTab(
                     currentUser = currentUser,
                     members = members,
+                    presenceMap = presenceMap,
+                    lastSeenMap = lastSeenMap,
                     onUpdateRole = viewModel::adminUpdateRole,
                     onToggleMute = viewModel::adminToggleMute,
                     onToggleBan = viewModel::adminToggleBan
@@ -199,6 +206,7 @@ fun AdminConsoleScreen(
                 4 -> BroadcastTab(
                     activeTitle = activeBroadcast?.title ?: "",
                     activeMessage = activeBroadcast?.message ?: "",
+                    activePriority = activeBroadcast?.parsedPriority ?: BroadcastPriority.INFO,
                     hasActive = activeBroadcast?.active == true,
                     onPublish = viewModel::adminPublishBroadcast,
                     onClear = viewModel::adminClearBroadcast
@@ -214,13 +222,18 @@ fun AdminConsoleScreen(
 @Composable
 private fun OverviewTab(
     members: List<UserProfile>,
+    presenceMap: Map<String, PresenceRecord>,
+    lastSeenMap: Map<String, LastSeenRecord>,
     channels: List<Channel>,
     totalMessages: Int,
     onToggleGlobalLock: (Boolean) -> Unit,
     onJumpTab: (Int) -> Unit
 ) {
     val palette = LocalCampusPalette.current
-    val onlineCount = members.count { it.parsedStatus != UserStatus.AWAY && !it.banned }
+    val onlineCount = members.count { m ->
+        val resolved = resolveEffectivePresence(presenceMap[m.uid], lastSeenMap[m.uid], m)
+        !m.banned && (resolved.state == PresenceState.ONLINE || resolved.state == PresenceState.INACTIVE)
+    }
     val mutedCount = members.count { it.muted }
     val bannedCount = members.count { it.banned }
 
@@ -313,6 +326,8 @@ private fun StatTile(label: String, value: String, modifier: Modifier = Modifier
 private fun MembersTab(
     currentUser: UserProfile?,
     members: List<UserProfile>,
+    presenceMap: Map<String, PresenceRecord>,
+    lastSeenMap: Map<String, LastSeenRecord>,
     onUpdateRole: (UserProfile, UserRole) -> Unit,
     onToggleMute: (UserProfile) -> Unit,
     onToggleBan: (UserProfile) -> Unit
@@ -338,6 +353,7 @@ private fun MembersTab(
             items(filtered, key = { it.uid }) { member ->
                 val isSelf = member.uid == currentUser?.uid
                 val canModThisMember = !isSelf && (isAdmin || member.parsedRole == UserRole.STUDENT)
+                val resolved = resolveEffectivePresence(presenceMap[member.uid], lastSeenMap[member.uid], member)
 
                 Surface(
                     color = palette.surfaceElevated,
@@ -348,7 +364,12 @@ private fun MembersTab(
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            CampusAvatar(member.name, member.picture, member.parsedStatus, 40.dp)
+                            CampusAvatar(
+                                name = member.name,
+                                pictureUrl = member.picture,
+                                presenceState = resolved.state,
+                                size = 40.dp
+                            )
                             Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -358,7 +379,7 @@ private fun MembersTab(
                                 }
                                 Text(
                                     text = buildString {
-                                        append(member.parsedStatus.label)
+                                        append(formatPresenceSubtitle(resolved))
                                         if (member.muted) append(" • MUTED")
                                         if (member.banned) append(" • BANNED")
                                     },
@@ -581,16 +602,18 @@ private fun MessagesTab(
             modifier = Modifier.fillMaxWidth()
         )
         Spacer(modifier = Modifier.height(8.dp))
-        Row(
+        LazyRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            FilterChip(
-                selected = selectedChannelSlug == "all",
-                onClick = { selectedChannelSlug = "all" },
-                label = { Text("All") }
-            )
-            channels.take(3).forEach { ch ->
+            item {
+                FilterChip(
+                    selected = selectedChannelSlug == "all",
+                    onClick = { selectedChannelSlug = "all" },
+                    label = { Text("All") }
+                )
+            }
+            items(channels, key = { it.slug }) { ch ->
                 FilterChip(
                     selected = selectedChannelSlug == ch.slug,
                     onClick = { selectedChannelSlug = ch.slug },
@@ -650,6 +673,7 @@ private fun MessagesTab(
 private fun BroadcastTab(
     activeTitle: String,
     activeMessage: String,
+    activePriority: BroadcastPriority,
     hasActive: Boolean,
     onPublish: (title: String, message: String, priority: BroadcastPriority) -> Unit,
     onClear: () -> Unit
@@ -657,7 +681,7 @@ private fun BroadcastTab(
     val palette = LocalCampusPalette.current
     var title by remember(activeTitle) { mutableStateOf(activeTitle) }
     var message by remember(activeMessage) { mutableStateOf(activeMessage) }
-    var priority by remember { mutableStateOf(BroadcastPriority.INFO) }
+    var priority by remember(activePriority) { mutableStateOf(activePriority) }
 
     Column(
         modifier = Modifier

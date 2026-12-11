@@ -4,15 +4,22 @@ import android.content.Context
 import com.example.R
 import com.example.data.firestore.OperationType
 import com.example.data.firestore.handleFirestoreError
+import com.example.data.model.ArcadeScoreEntry
+import com.example.data.model.ArcadeValidation
 import com.example.data.model.BroadcastAnnouncement
 import com.example.data.model.CAMPUS_SCOPE_DEFAULT
 import com.example.data.model.Channel
 import com.example.data.model.ChatMessage
 import com.example.data.model.DEFAULT_CAMPUS_CHANNELS
 import com.example.data.model.DmThread
+import com.example.data.model.NotificationCategory
+import com.example.data.model.NotificationItem
 import com.example.data.model.OWNER_ADMIN_EMAIL
+import com.example.data.model.PresenceState
 import com.example.data.model.ReadState
 import com.example.data.model.TypingStatus
+import com.example.data.model.UserAvailability
+import com.example.data.model.UserPrivateInfo
 import com.example.data.model.UserProfile
 import com.example.data.model.UserRole
 import com.example.data.model.UserStatus
@@ -48,10 +55,14 @@ class ChatRepository(
 
     private fun requireUserId(): String {
         return auth.currentUser?.uid
-            ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+            ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
     }
 
-    suspend fun ensureSignedInUserSynced(user: FirebaseUser): Result<Unit> {
+    /**
+     * Backwards-compatible idempotent user sync and 10X schema migration.
+     * Preserves existing role, muted, banned, name, picture, and /admins/{uid} permissions.
+     */
+    suspend fun ensureSignedInUserSynced(user: FirebaseUser, sessionId: String? = null): Result<Unit> {
         val uid = user.uid
         val userPath = "users/$uid"
         return try {
@@ -59,8 +70,10 @@ class ChatRepository(
             val userDocRef = db.collection("users").document(uid)
             val snapshot = userDocRef.get().await()
 
+            val phoneSuffix = user.phoneNumber?.takeLast(4)?.takeIf { it.isNotBlank() }
             val rawName = (user.displayName?.takeIf { it.isNotBlank() }
-                ?: user.email?.substringBefore("@")
+                ?: user.email?.substringBefore("@")?.takeIf { it.isNotBlank() }
+                ?: phoneSuffix?.let { "Student $it" }
                 ?: "Student")
                 .trim()
                 .let { if (it.length < 2) "Student" else it.take(60) }
@@ -78,6 +91,12 @@ class ChatRepository(
                     "muted" to false,
                     "banned" to false,
                     "campusScope" to CAMPUS_SCOPE_DEFAULT,
+                    "bio" to "",
+                    "classYear" to "",
+                    "major" to "",
+                    "studyGroup" to "",
+                    "availability" to UserAvailability.AVAILABLE.raw,
+                    "availabilityNote" to "",
                     "lastSeen" to FieldValue.serverTimestamp(),
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
@@ -90,29 +109,75 @@ class ChatRepository(
                     "lastSeen" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
+                // Backfill missing 10X profile fields safely without overwriting user edits
+                if (!snapshot.contains("availability")) {
+                    val legacyStatus = UserStatus.fromRaw(snapshot.getString("status"))
+                    updates["availability"] = if (legacyStatus == UserStatus.STUDYING) {
+                        UserAvailability.STUDYING.raw
+                    } else {
+                        UserAvailability.AVAILABLE.raw
+                    }
+                }
+                if (!snapshot.contains("bio")) updates["bio"] = ""
+                if (!snapshot.contains("classYear")) updates["classYear"] = ""
+                if (!snapshot.contains("major")) updates["major"] = ""
+                if (!snapshot.contains("studyGroup")) updates["studyGroup"] = ""
+                if (!snapshot.contains("availabilityNote")) updates["availabilityNote"] = ""
                 if (isOwnerEmail && existingRole != UserRole.ADMIN.raw) {
                     updates["role"] = UserRole.ADMIN.raw
                 }
                 userDocRef.update(updates).await()
             }
 
-            // Isolated private PII email document
+            // Isolated private PII document (/users/{uid}/private/info)
             val email = (user.email ?: "").take(160)
-            val privateRef = userDocRef.collection("private").document("info")
-            val privateSnap = privateRef.get().await()
-            if (!privateSnap.exists()) {
-                privateRef.set(
+            val phone = (user.phoneNumber ?: "").take(24)
+            val privateInfoRef = userDocRef.collection("private").document("info")
+            val privateInfoSnap = privateInfoRef.get().await()
+            if (!privateInfoSnap.exists()) {
+                privateInfoRef.set(
+                    buildMap<String, Any> {
+                        put("uid", uid)
+                        put("email", email)
+                        if (phone.isNotBlank()) {
+                            put("phoneNumber", phone)
+                            put("phoneVerified", true)
+                        } else {
+                            put("phoneNumber", "")
+                            put("phoneVerified", false)
+                        }
+                        put("createdAt", FieldValue.serverTimestamp())
+                        put("updatedAt", FieldValue.serverTimestamp())
+                    }
+                ).await()
+            } else {
+                val updates = mutableMapOf<String, Any>()
+                if (privateInfoSnap.getString("email") != email) updates["email"] = email
+                if (phone.isNotBlank() && privateInfoSnap.getString("phoneNumber") != phone) {
+                    updates["phoneNumber"] = phone
+                    updates["phoneVerified"] = true
+                }
+                if (updates.isNotEmpty()) {
+                    updates["updatedAt"] = FieldValue.serverTimestamp()
+                    privateInfoRef.update(updates).await()
+                }
+            }
+
+            // Isolated private privacy/notification preferences (/users/{uid}/private/preferences)
+            val prefsRef = userDocRef.collection("private").document("preferences")
+            if (!prefsRef.get().await().exists()) {
+                prefsRef.set(
                     mapOf(
                         "uid" to uid,
-                        "email" to email,
+                        "showOnlineStatus" to true,
+                        "showLastSeen" to true,
+                        "allowDmFromClassmates" to true,
+                        "notifyInactiveChannels" to true,
+                        "notifyDirectMessages" to true,
+                        "notifyBroadcasts" to true,
+                        "notifyArcade" to true,
+                        "notifySecurity" to true,
                         "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            } else if (privateSnap.getString("email") != email) {
-                privateRef.update(
-                    mapOf(
-                        "email" to email,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 ).await()
@@ -136,6 +201,36 @@ class ChatRepository(
 
             // Seed default 5 school channels if missing
             seedDefaultChannelsIfMissing(uid)
+
+            // Initialize separated /presence/{uid} and /last_seen/{uid} if absent (migration safety)
+            val presenceRef = db.collection("presence").document(uid)
+            if (!presenceRef.get().await().exists()) {
+                val payload = buildMap<String, Any> {
+                    put("uid", uid)
+                    put("campusScope", CAMPUS_SCOPE_DEFAULT)
+                    put("state", PresenceState.ONLINE.raw)
+                    put("availability", UserAvailability.AVAILABLE.raw)
+                    put("visibility", "campus")
+                    put("activeConnectionCount", 1)
+                    if (!sessionId.isNullOrBlank()) put("sessionId", sessionId)
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }
+                presenceRef.set(payload).await()
+            }
+
+            val lastSeenRef = db.collection("last_seen").document(uid)
+            if (!lastSeenRef.get().await().exists()) {
+                val payload = buildMap<String, Any> {
+                    put("uid", uid)
+                    put("campusScope", CAMPUS_SCOPE_DEFAULT)
+                    put("visibleToCampus", true)
+                    put("lastActiveAt", FieldValue.serverTimestamp())
+                    if (!sessionId.isNullOrBlank()) put("sessionId", sessionId)
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }
+                lastSeenRef.set(payload).await()
+            }
+
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -143,6 +238,46 @@ class ChatRepository(
             handleFirestoreError(e, OperationType.WRITE, userPath)
             Result.failure(e)
         }
+    }
+
+    suspend fun syncLinkedPhoneToPrivateInfo(uid: String, phoneNumber: String): Result<Unit> {
+        val path = "users/$uid/private/info"
+        return try {
+            val activeUid = requireUserId()
+            check(activeUid == uid)
+            val ref = db.collection("users").document(uid).collection("private").document("info")
+            ref.update(
+                mapOf(
+                    "phoneNumber" to phoneNumber.take(24),
+                    "phoneVerified" to phoneNumber.isNotBlank(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    fun observePrivateInfo(uid: String): Flow<UserPrivateInfo?> = flow {
+        val activeUid = requireUserId()
+        check(activeUid == uid)
+        val docRef = db.collection("users").document(uid).collection("private").document("info")
+        emitAll(
+            docRef.snapshots()
+                .map { snap ->
+                    if (!snap.exists()) null
+                    else snap.toObject(UserPrivateInfo::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                .catch { error ->
+                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                    if (fe == null && error is CancellationException) throw error
+                    emit(null)
+                }
+        )
     }
 
     private suspend fun seedDefaultChannelsIfMissing(uid: String) {
@@ -153,19 +288,27 @@ class ChatRepository(
         val existingIds = existingSnap.documents.map { it.id }.toSet()
         for ((slug, icon, topic) in DEFAULT_CAMPUS_CHANNELS) {
             if (slug !in existingIds) {
-                db.collection("channels").document(slug).set(
-                    mapOf(
-                        "slug" to slug,
-                        "name" to slug,
-                        "topic" to topic,
-                        "icon" to icon,
-                        "locked" to false,
-                        "campusScope" to CAMPUS_SCOPE_DEFAULT,
-                        "createdBy" to uid,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+                try {
+                    db.collection("channels").document(slug).set(
+                        mapOf(
+                            "slug" to slug,
+                            "name" to slug,
+                            "topic" to topic,
+                            "icon" to icon,
+                            "locked" to false,
+                            "campusScope" to CAMPUS_SCOPE_DEFAULT,
+                            "createdBy" to uid,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code != FirebaseFirestoreException.Code.PERMISSION_DENIED &&
+                        e.code != FirebaseFirestoreException.Code.ALREADY_EXISTS
+                    ) {
+                        throw e
+                    }
+                }
             }
         }
     }
@@ -209,15 +352,7 @@ class ChatRepository(
                 .snapshots()
                 .map { snapshot ->
                     snapshot.toObjects(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedWith(
-                            compareBy<UserProfile> {
-                                when (it.parsedStatus) {
-                                    UserStatus.ONLINE -> 0
-                                    UserStatus.STUDYING -> 1
-                                    UserStatus.AWAY -> 2
-                                }
-                            }.thenBy { it.name.lowercase() }
-                        )
+                        .sortedBy { it.name.lowercase() }
                 }
                 .handleFlowError(OperationType.LIST, path, uid)
         )
@@ -270,7 +405,6 @@ class ChatRepository(
                     if (firestoreError?.code == FirebaseFirestoreException.Code.NOT_FOUND ||
                         firestoreError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
                     ) {
-                        // Missing broadcast doc evaluates as no active announcement
                         emit(null)
                     } else {
                         if (firestoreError == null && error is CancellationException) throw error
@@ -331,11 +465,32 @@ class ChatRepository(
         )
     }
 
+    fun observeDmTyping(dmId: String): Flow<List<TypingStatus>> = flow {
+        val uid = requireUserId()
+        val path = "dm_threads/$dmId/typing"
+        emitAll(
+            db.collection("dm_threads").document(dmId).collection("typing")
+                .whereArrayContains("participantUids", uid)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(TypingStatus::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .filter { it.active && it.uid != uid }
+                }
+                .catch { error ->
+                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                    if (fe == null && error is CancellationException) throw error
+                    emit(emptyList())
+                }
+        )
+    }
+
     suspend fun sendChannelMessage(
         channelId: String,
         sender: UserProfile,
         content: String,
-        imageDataUri: String?
+        imageDataUri: String?,
+        replyTo: ChatMessage? = null,
+        sessionId: String? = null
     ): Result<Unit> {
         val path = "channels/$channelId/messages"
         return try {
@@ -354,12 +509,18 @@ class ChatRepository(
                 put("senderUid", uid)
                 put("senderName", sender.name.ifBlank { "Student" }.take(60))
                 put("senderPicture", sender.picture.take(300_000))
-                put("senderRole", sender.role)
+                put("senderRole", sender.parsedRole.raw)
                 put("content", trimmed)
                 if (imageDataUri != null) put("image", imageDataUri)
                 put("pinned", false)
                 put("reactions", emptyMap<String, List<String>>())
                 put("seenBy", listOf(uid))
+                if (replyTo != null && replyTo.id.isNotBlank()) {
+                    put("replyToId", replyTo.id)
+                    put("replyToSenderName", replyTo.senderName.take(60))
+                    put("replyToPreview", replyTo.content.ifBlank { "📷 Photo attachment" }.take(140))
+                }
+                if (!sessionId.isNullOrBlank()) put("sessionId", sessionId)
                 put("createdAt", FieldValue.serverTimestamp())
                 put("updatedAt", FieldValue.serverTimestamp())
             }
@@ -379,11 +540,14 @@ class ChatRepository(
         peerUid: String,
         sender: UserProfile,
         content: String,
-        imageDataUri: String?
+        imageDataUri: String?,
+        replyTo: ChatMessage? = null,
+        sessionId: String? = null
     ): Result<String> {
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
         val dmId = buildDmRoomId(uid, peerUid)
-        val path = "dm_threads/$dmId/messages"
+        var currentOp = OperationType.GET
+        var currentPath = "dm_threads/$dmId"
         return try {
             val trimmed = content.trim().take(2000)
             require(trimmed.isNotEmpty() || !imageDataUri.isNullOrEmpty()) { "Message cannot be empty." }
@@ -397,25 +561,31 @@ class ChatRepository(
             val threadRef = db.collection("dm_threads").document(dmId)
             val threadSnap = threadRef.get().await()
             if (!threadSnap.exists()) {
+                currentOp = OperationType.CREATE
                 threadRef.set(
-                    mapOf(
-                        "participantUids" to participants,
-                        "lastMessagePreview" to preview,
-                        "lastSenderUid" to uid,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
+                    buildMap<String, Any> {
+                        put("participantUids", participants)
+                        put("lastMessagePreview", preview)
+                        put("lastSenderUid", uid)
+                        if (!sessionId.isNullOrBlank()) put("sessionId", sessionId)
+                        put("createdAt", FieldValue.serverTimestamp())
+                        put("updatedAt", FieldValue.serverTimestamp())
+                    }
                 ).await()
             } else {
+                currentOp = OperationType.UPDATE
                 threadRef.update(
-                    mapOf(
-                        "lastMessagePreview" to preview,
-                        "lastSenderUid" to uid,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
+                    buildMap<String, Any> {
+                        put("lastMessagePreview", preview)
+                        put("lastSenderUid", uid)
+                        if (!sessionId.isNullOrBlank()) put("sessionId", sessionId)
+                        put("updatedAt", FieldValue.serverTimestamp())
+                    }
                 ).await()
             }
 
+            currentOp = OperationType.CREATE
+            currentPath = "dm_threads/$dmId/messages"
             val msgRef = threadRef.collection("messages").document()
             val payload: Map<String, Any> = buildMap {
                 put("roomId", dmId)
@@ -423,13 +593,19 @@ class ChatRepository(
                 put("senderUid", uid)
                 put("senderName", sender.name.ifBlank { "Student" }.take(60))
                 put("senderPicture", sender.picture.take(300_000))
-                put("senderRole", sender.role)
+                put("senderRole", sender.parsedRole.raw)
                 put("content", trimmed)
                 if (imageDataUri != null) put("image", imageDataUri)
                 put("pinned", false)
                 put("reactions", emptyMap<String, List<String>>())
                 put("seenBy", listOf(uid))
                 put("participantUids", participants)
+                if (replyTo != null && replyTo.id.isNotBlank()) {
+                    put("replyToId", replyTo.id)
+                    put("replyToSenderName", replyTo.senderName.take(60))
+                    put("replyToPreview", replyTo.content.ifBlank { "📷 Photo attachment" }.take(140))
+                }
+                if (!sessionId.isNullOrBlank()) put("sessionId", sessionId)
                 put("createdAt", FieldValue.serverTimestamp())
                 put("updatedAt", FieldValue.serverTimestamp())
             }
@@ -440,7 +616,36 @@ class ChatRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, path)
+            handleFirestoreError(e, currentOp, currentPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun editMessage(
+        roomType: String,
+        roomId: String,
+        messageId: String,
+        newContent: String,
+        sessionId: String? = null
+    ): Result<Unit> {
+        val collectionRoot = if (roomType == "dm") "dm_threads" else "channels"
+        val docRef = db.collection(collectionRoot).document(roomId).collection("messages").document(messageId)
+        return try {
+            requireUserId()
+            val trimmed = newContent.trim().take(2000)
+            require(trimmed.isNotEmpty()) { "Edited message cannot be empty." }
+            val updates = buildMap<String, Any> {
+                put("content", trimmed)
+                put("editedAt", FieldValue.serverTimestamp())
+                put("updatedAt", FieldValue.serverTimestamp())
+                if (!sessionId.isNullOrBlank()) put("sessionId", sessionId)
+            }
+            docRef.update(updates).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
             Result.failure(e)
         }
     }
@@ -549,10 +754,44 @@ class ChatRepository(
         }
     }
 
-    suspend fun updateUserProfile(
+    suspend fun setDmTypingStatus(
+        dmId: String,
+        participantUids: List<String>,
         uid: String,
         name: String,
-        status: UserStatus,
+        active: Boolean
+    ) {
+        val path = "dm_threads/$dmId/typing/$uid"
+        try {
+            if (auth.currentUser?.uid != uid || participantUids.size != 2) return
+            val threadRef = db.collection("dm_threads").document(dmId)
+            if (!threadRef.get().await().exists()) return
+            threadRef.collection("typing").document(uid)
+                .set(
+                    mapOf(
+                        "uid" to uid,
+                        "name" to name.ifBlank { "Student" }.take(60),
+                        "active" to active,
+                        "participantUids" to participantUids,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+        }
+    }
+
+    suspend fun updateFullUserProfile(
+        uid: String,
+        name: String,
+        bio: String,
+        classYear: String,
+        major: String,
+        studyGroup: String,
+        availability: UserAvailability,
+        availabilityNote: String,
         picture: String
     ): Result<Unit> {
         val path = "users/$uid"
@@ -563,10 +802,22 @@ class ChatRepository(
             require(cleanName.length in 2..60) { "Display name must be between 2 and 60 characters." }
             require(picture.length <= 300_000) { "Avatar image is too large." }
 
+            val legacyStatus = when (availability) {
+                UserAvailability.STUDYING -> UserStatus.STUDYING.raw
+                UserAvailability.BUSY -> UserStatus.AWAY.raw
+                UserAvailability.AVAILABLE -> UserStatus.ONLINE.raw
+            }
+
             db.collection("users").document(uid).update(
                 mapOf(
                     "name" to cleanName,
-                    "status" to status.raw,
+                    "bio" to bio.trim().take(240),
+                    "classYear" to classYear.trim().take(32),
+                    "major" to major.trim().take(80),
+                    "studyGroup" to studyGroup.trim().take(80),
+                    "availability" to availability.raw,
+                    "availabilityNote" to availabilityNote.trim().take(80),
+                    "status" to legacyStatus,
                     "picture" to picture,
                     "lastSeen" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
@@ -592,6 +843,170 @@ class ChatRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    // --- NOTIFICATION CENTER INBOX ---
+    fun observeNotifications(uid: String): Flow<List<NotificationItem>> = flow {
+        val activeUid = requireUserId()
+        check(activeUid == uid)
+        val path = "users/$uid/notifications"
+        emitAll(
+            db.collection("users").document(uid).collection("notifications")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(NotificationItem::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+                        .take(80)
+                }
+                .handleFlowError(OperationType.LIST, path, uid)
+        )
+    }
+
+    suspend fun recordNotificationIfNew(
+        uid: String,
+        notificationId: String,
+        category: NotificationCategory,
+        title: String,
+        body: String,
+        deepLinkType: String,
+        deepLinkRoomId: String
+    ) {
+        try {
+            if (auth.currentUser?.uid != uid) return
+            val safeId = notificationId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(128)
+            if (safeId.isBlank()) return
+            val ref = db.collection("users").document(uid).collection("notifications").document(safeId)
+            if (!ref.get().await().exists()) {
+                ref.set(
+                    mapOf(
+                        "uid" to uid,
+                        "category" to category.raw,
+                        "title" to title.trim().ifBlank { "CampusConnect" }.take(120),
+                        "body" to body.trim().ifBlank { "New activity" }.take(300),
+                        "deepLinkType" to deepLinkType,
+                        "deepLinkRoomId" to deepLinkRoomId.take(128),
+                        "read" to false,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    suspend fun markNotificationRead(uid: String, notificationId: String) {
+        try {
+            if (auth.currentUser?.uid != uid) return
+            db.collection("users").document(uid).collection("notifications").document(notificationId)
+                .update(
+                    mapOf(
+                        "read" to true,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+        } catch (_: Exception) {
+        }
+    }
+
+    suspend fun markAllNotificationsRead(uid: String, items: List<NotificationItem>) {
+        try {
+            if (auth.currentUser?.uid != uid) return
+            val unread = items.filter { !it.read }
+            if (unread.isEmpty()) return
+            unread.chunked(400).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { n ->
+                    val ref = db.collection("users").document(uid).collection("notifications").document(n.id)
+                    batch.update(ref, mapOf("read" to true, "updatedAt" to FieldValue.serverTimestamp()))
+                }
+                batch.commit().await()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    suspend fun clearNotifications(uid: String, items: List<NotificationItem>) {
+        try {
+            if (auth.currentUser?.uid != uid) return
+            items.chunked(400).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { n ->
+                    val ref = db.collection("users").document(uid).collection("notifications").document(n.id)
+                    batch.delete(ref)
+                }
+                batch.commit().await()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    // --- GLOBAL CLASSIC ARCADE LEADERBOARD ---
+    fun observeArcadeLeaderboard(gameKey: String): Flow<List<ArcadeScoreEntry>> = flow {
+        val uid = requireUserId()
+        val path = "arcade_scores"
+        emitAll(
+            db.collection(path)
+                .whereEqualTo("campusScope", CAMPUS_SCOPE_DEFAULT)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(ArcadeScoreEntry::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .filter { it.gameKey == gameKey }
+                        .sortedByDescending { it.score }
+                        .take(10)
+                }
+                .handleFlowError(OperationType.LIST, path, uid)
+        )
+    }
+
+    suspend fun submitArcadeScore(
+        uid: String,
+        playerName: String,
+        playerPicture: String,
+        gameKey: String,
+        score: Int,
+        durationMs: Long,
+        sessionId: String
+    ): Result<Boolean> {
+        val scoreId = "${gameKey}_$uid"
+        val docRef = db.collection("arcade_scores").document(scoreId)
+        return try {
+            val activeUid = requireUserId()
+            check(activeUid == uid)
+            if (!ArcadeValidation.isPlausibleRun(gameKey, score, durationMs)) {
+                return Result.failure(IllegalArgumentException("Score run outside plausible bounds."))
+            }
+            val snap = docRef.get().await()
+            val payload = mapOf(
+                "uid" to uid,
+                "playerName" to playerName.ifBlank { "Student" }.take(60),
+                "playerPicture" to playerPicture.take(300_000),
+                "gameKey" to gameKey,
+                "score" to score,
+                "durationMs" to durationMs,
+                "campusScope" to CAMPUS_SCOPE_DEFAULT,
+                "sessionId" to sessionId,
+                "achievedAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (!snap.exists()) {
+                docRef.set(payload).await()
+                Result.success(true)
+            } else {
+                val prev = snap.getLong("score")?.toInt() ?: 0
+                if (score > prev) {
+                    docRef.update(payload).await()
+                    Result.success(true)
+                } else {
+                    Result.success(false)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docRef.path)
             Result.failure(e)
         }
     }

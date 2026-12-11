@@ -223,6 +223,7 @@ class AdminRepository(
             .trim('-')
             .take(40)
         val path = "channels/$slug"
+        var currentOp = OperationType.GET
         return try {
             val uid = requireUserId()
             require(slug.length >= 2) { "Channel name must be at least 2 characters." }
@@ -230,6 +231,7 @@ class AdminRepository(
             val cleanIcon = icon.trim().ifBlank { "#" }.take(16)
             val ref = db.collection("channels").document(slug)
             require(!ref.get().await().exists()) { "Channel #$slug already exists." }
+            currentOp = OperationType.CREATE
             ref.set(
                 mapOf(
                     "slug" to slug,
@@ -248,7 +250,7 @@ class AdminRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, path)
+            handleFirestoreError(e, currentOp, path)
             Result.failure(e)
         }
     }
@@ -446,6 +448,7 @@ class AdminRepository(
         staffUids: List<String>
     ): Result<Unit> {
         val path = "broadcasts/active"
+        var currentOp = OperationType.GET
         return try {
             val uid = requireUserId()
             val cleanMsg = message.trim().take(500)
@@ -454,6 +457,7 @@ class AdminRepository(
             val ref = db.collection("broadcasts").document("active")
             val snap = ref.get().await()
             if (!snap.exists()) {
+                currentOp = OperationType.CREATE
                 ref.set(
                     mapOf(
                         "title" to cleanTitle,
@@ -468,6 +472,7 @@ class AdminRepository(
                     )
                 ).await()
             } else {
+                currentOp = OperationType.UPDATE
                 ref.update(
                     mapOf(
                         "title" to cleanTitle,
@@ -485,7 +490,7 @@ class AdminRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, path)
+            handleFirestoreError(e, currentOp, path)
             Result.failure(e)
         }
     }

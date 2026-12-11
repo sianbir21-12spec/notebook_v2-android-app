@@ -1,0 +1,12 @@
+{
+  "name": "campusconnect-cloud-functions",
+  "description": "Server-side Firebase Cloud Functions for RTDB->Firestore presence sync, FCM push dispatch, and Firebase Auth refresh-token revocation.",
+  "engines": {
+    "node": "20"
+  },
+  "main": "index.js",
+  "dependencies": {
+    "firebase-admin": "^12.7.0",
+    "firebase-functions": "^5.1.1"
+  }
+}

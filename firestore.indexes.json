@@ -41,34 +41,6 @@
           "order": "DESCENDING"
         }
       ]
-    },
-    {
-      "collectionGroup": "presence",
-      "queryScope": "COLLECTION",
-      "fields": [
-        {
-          "fieldPath": "campusScope",
-          "order": "ASCENDING"
-        },
-        {
-          "fieldPath": "visibility",
-          "order": "ASCENDING"
-        }
-      ]
-    },
-    {
-      "collectionGroup": "last_seen",
-      "queryScope": "COLLECTION",
-      "fields": [
-        {
-          "fieldPath": "campusScope",
-          "order": "ASCENDING"
-        },
-        {
-          "fieldPath": "visibleToCampus",
-          "order": "ASCENDING"
-        }
-      ]
     }
   ],
   "fieldOverrides": []

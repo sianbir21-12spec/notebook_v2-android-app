@@ -197,6 +197,20 @@ class SecurityAndValidationTest {
             PhoneAuthValidation.splitPastedE164("+33 6 12 34 56 78", listOf("+1", "+91", "+44"))
         )
 
+        // Repeated +1 1 555... still normalizes
+        assertEquals("+15551234567", PhoneAuthValidation.formatE164("+1", "+1 1 555 123 4567"))
+
+        // +49 Berlin short number is valid under widened 5..11 range
+        assertEquals("+4930123456", PhoneAuthValidation.formatE164("+49", "30 123456"))
+        assertTrue(PhoneAuthValidation.isValidForCountry("+49", "30 123456"))
+
+        // +1 11-digit non-CC number preserves all 11 digits, fails validation, and gives plain "too many digits" message
+        assertEquals("+199300999438", PhoneAuthValidation.formatE164("+1", "99300999438"))
+        assertFalse(PhoneAuthValidation.isValidForCountry("+1", "99300999438"))
+        val tooManyDigitsMsg = PhoneAuthValidation.validatePhoneInput("+1", "99300999438")!!
+        assertTrue(tooManyDigitsMsg.contains("too many digits", ignoreCase = true))
+        assertFalse(tooManyDigitsMsg.contains("repeat the country code", ignoreCase = true))
+
         // Country-aware validation prevents 17042 TOO_LONG before reaching Firebase
         assertTrue(PhoneAuthValidation.isValidForCountry("+1", "5551234567"))
         assertFalse(PhoneAuthValidation.isValidForCountry("+1", "555123456789"))

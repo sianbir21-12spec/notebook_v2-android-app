@@ -10,3 +10,6 @@ Native Kotlin & Jetpack Compose Material 3 Android application for school friend
 - **Multi-Device Session Management**: Device session registry enforcing active `sessionId` tokens in `firestore.rules` plus explicit emergency global token revocation via Cloud Functions.
 - **Classic Campus Arcade**: Four native Compose Canvas retro games (**Classic Snake**, **Space Defender**, **Flappy Campus**, **Brick Breaker**) with validated global Top 10 leaderboards and score sharing.
 - **Campus Moderation Console & Themes**: Admin/moderator role controls, audit logs, global broadcasts, and **Midnight**, **Ocean**, and **Forest** themes in Dark, Light, and System modes.
+
+## Security Notes
+- **Single-Device vs. Global Revocation**: Revoking an individual device session marks it revoked in Firestore, blocks subsequent `sessionId`-gated writes, and triggers client-side sign-out on that device, without revoking the user's shared Firebase Auth refresh tokens (so other devices stay signed in). **Revoke All Sessions** is the path that calls `revokeRefreshTokens(uid)` to invalidate Firebase Auth tokens globally; enforcing token-level read cutoff on a single revoked device would require session custom claims paired with read-rule checks or per-device token rotation.

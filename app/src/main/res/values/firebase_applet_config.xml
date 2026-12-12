@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8" standalone="no"?>
 <resources>
     <string name="firestore_database_id" translatable="false">ai-studio-android-notebook-133f6e07-6997-46c4-952c-fcf16bb41549</string>
+    <string name="firebase_database_url" translatable="false">https://gen-lang-client-0933769642-default-rtdb.asia-southeast1.firebasedatabase.app</string>
 </resources>

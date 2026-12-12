@@ -115,30 +115,44 @@ class PresenceRepository(
     private var rtdbListener: ValueEventListener? = null
     private var rtdbConnectedRefPath: String? = null
 
-    fun isRtdbConfigured(): Boolean {
+    private fun resolveRtdbUrl(): String? {
         val optionsUrl = try {
             FirebaseApp.getInstance().options.databaseUrl
         } catch (_: Exception) {
             null
         }
-        if (!optionsUrl.isNullOrBlank()) return true
+        if (!optionsUrl.isNullOrBlank()) return optionsUrl
         val resId = appContext.resources.getIdentifier("firebase_database_url", "string", appContext.packageName)
-        return resId != 0 && appContext.getString(resId).isNotBlank()
+        if (resId == 0) return null
+        return appContext.getString(resId).trim().takeIf { it.isNotBlank() }
     }
+
+    private fun rtdbInstance(): FirebaseDatabase {
+        val url = resolveRtdbUrl()
+        return if (!url.isNullOrBlank()) {
+            FirebaseDatabase.getInstance(url)
+        } else {
+            FirebaseDatabase.getInstance()
+        }
+    }
+
+    fun isRtdbConfigured(): Boolean = resolveRtdbUrl() != null
 
     fun startRtdbConnectionTracking(uid: String, sessionId: String, initialState: PresenceState) {
         if (!isRtdbConfigured()) {
             Log.i(TAG, "RTDB databaseUrl not provisioned; using Firestore multi-device connection leases.")
             return
         }
+        if (auth.currentUser?.uid != uid) return
         try {
-            val rtdb = FirebaseDatabase.getInstance()
+            val rtdb = rtdbInstance()
             val connRef = rtdb.getReference("status/$uid/connections/$sessionId")
             val connectedRef = rtdb.getReference(".info/connected")
             stopRtdbConnectionTracking(uid, sessionId)
 
             val listener = object : ValueEventListener {
                 override fun onDataChange(snapshot: DataSnapshot) {
+                    if (auth.currentUser?.uid != uid) return
                     val connected = snapshot.getValue(Boolean::class.java) ?: false
                     if (connected) {
                         connRef.onDisconnect().removeValue()
@@ -158,7 +172,9 @@ class PresenceRepository(
                 }
 
                 override fun onCancelled(error: DatabaseError) {
-                    Log.w(TAG, "RTDB .info/connected cancelled: ${error.message}")
+                    if (auth.currentUser?.uid == uid) {
+                        Log.w(TAG, "RTDB .info/connected cancelled: ${error.message}")
+                    }
                 }
             }
             rtdbListener = listener
@@ -170,9 +186,9 @@ class PresenceRepository(
     }
 
     fun updateRtdbConnectionState(uid: String, sessionId: String, state: PresenceState) {
-        if (!isRtdbConfigured()) return
+        if (!isRtdbConfigured() || auth.currentUser?.uid != uid) return
         try {
-            val ref = FirebaseDatabase.getInstance()
+            val ref = rtdbInstance()
                 .getReference("status/$uid/connections/$sessionId")
             if (state == PresenceState.OFFLINE) {
                 ref.removeValue()
@@ -191,12 +207,14 @@ class PresenceRepository(
     fun stopRtdbConnectionTracking(uid: String, sessionId: String) {
         if (!isRtdbConfigured()) return
         try {
-            val rtdb = FirebaseDatabase.getInstance()
+            val rtdb = rtdbInstance()
             rtdbListener?.let { listener ->
                 rtdb.getReference(rtdbConnectedRefPath ?: ".info/connected").removeEventListener(listener)
             }
             rtdbListener = null
-            rtdb.getReference("status/$uid/connections/$sessionId").removeValue()
+            if (auth.currentUser?.uid == uid) {
+                rtdb.getReference("status/$uid/connections/$sessionId").removeValue()
+            }
         } catch (_: Exception) {
         }
     }

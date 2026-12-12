@@ -482,16 +482,23 @@ class ChatViewModel(
                 val loadedPrivacy = withTimeoutOrNull(3000L) {
                     rawPrivacyPreferencesFlow.filterNotNull().first()
                 } ?: UserPrivacyPreferences(uid = user.uid)
-                if (loadedPrivacy.showOnlineStatus) {
-                    presenceRepo.startRtdbConnectionTracking(user.uid, sid, presenceTracker.computeDeviceState())
-                    rtdbTrackingActive = true
-                } else {
-                    presenceRepo.stopRtdbConnectionTracking(user.uid, sid)
-                    rtdbTrackingActive = false
-                }
+                updateRtdbTracking(loadedPrivacy.showOnlineStatus, sid)
                 publishPresenceSnapshot(loadedPrivacy)
             }
             _isSyncingUser.value = false
+        }
+    }
+
+    private fun updateRtdbTracking(enabled: Boolean, sid: String) {
+        if (sid.isBlank()) return
+        if (enabled) {
+            if (rtdbTrackingActive || _sessionRevoked.value) return
+            rtdbTrackingActive = true
+            presenceRepo.startRtdbConnectionTracking(currentUserId, sid, presenceTracker.computeDeviceState())
+        } else {
+            if (!rtdbTrackingActive) return
+            rtdbTrackingActive = false
+            presenceRepo.stopRtdbConnectionTracking(currentUserId, sid)
         }
     }
 
@@ -500,6 +507,7 @@ class ChatViewModel(
             sessionRepo.observeIsCurrentSessionRevoked(uid, sid).collect { revoked ->
                 if (revoked) {
                     _sessionRevoked.value = true
+                    updateRtdbTracking(false, sid)
                     _events.tryEmit(
                         ChatUiEvent.ShowMessage("This device session was revoked. Signing out…")
                     )
@@ -518,13 +526,7 @@ class ChatViewModel(
             ) { fg, avail, priv, sid -> Triple(fg to sid, avail, priv) }
                 .collect { (fgAndSid, _, priv) ->
                     val sid = fgAndSid.second
-                    if (priv.showOnlineStatus && !rtdbTrackingActive && !_sessionRevoked.value) {
-                        presenceRepo.startRtdbConnectionTracking(currentUserId, sid, presenceTracker.computeDeviceState())
-                        rtdbTrackingActive = true
-                    } else if (!priv.showOnlineStatus && rtdbTrackingActive) {
-                        presenceRepo.stopRtdbConnectionTracking(currentUserId, sid)
-                        rtdbTrackingActive = false
-                    }
+                    updateRtdbTracking(priv.showOnlineStatus && !_sessionRevoked.value, sid)
                     publishPresenceSnapshot(priv)
                 }
         }
@@ -688,11 +690,16 @@ class ChatViewModel(
                                 deepLinkRoomId = thread.lastSenderUid
                             )
                             if (prefs.notifyDirectMessages) {
+                                val dmAlertId = if (thread.lastMessageId.isNotBlank()) {
+                                    "dm_${thread.lastMessageId}".hashCode()
+                                } else {
+                                    thread.id.hashCode()
+                                }
                                 NotificationHelper.postLocalAlert(
                                     context = appContext,
                                     title = title,
                                     body = body,
-                                    notificationId = thread.id.hashCode(),
+                                    notificationId = dmAlertId,
                                     category = NotificationCategory.DM,
                                     deepLinkType = "dm",
                                     deepLinkRoomId = thread.lastSenderUid
@@ -1576,7 +1583,7 @@ class ChatViewModel(
         val sid = _currentSessionId.value
         if (sid.isNotBlank()) {
             sessionRepo.clearSessionFcmToken(currentUserId, sid)
-            presenceRepo.stopRtdbConnectionTracking(currentUserId, sid)
+            updateRtdbTracking(false, sid)
             presenceRepo.publishDevicePresence(
                 uid = currentUserId,
                 sessionId = sid,

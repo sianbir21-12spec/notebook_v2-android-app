@@ -321,18 +321,17 @@ fun PhoneOtpDialog(
                                 if (split != null) {
                                     val (matchedCode, localDigits) = split
                                     val isKnown = matchedCode in knownCodes
-                                    val cappedLocal = localDigits.take(PhoneAuthValidation.maxNationalDigits(matchedCode))
                                     uiState = if (isKnown) {
                                         uiState.copy(
                                             selectedCountryCode = matchedCode,
-                                            nationalNumber = cappedLocal,
+                                            nationalNumber = localDigits,
                                             errorMessage = null
                                         )
                                     } else {
                                         uiState.copy(
                                             selectedCountryCode = CUSTOM_COUNTRY_KEY,
                                             customCountryCode = matchedCode,
-                                            nationalNumber = cappedLocal,
+                                            nationalNumber = localDigits,
                                             errorMessage = null
                                         )
                                     }
@@ -341,35 +340,10 @@ fun PhoneOtpDialog(
                             }
 
                             val cleaned = input.filter { it.isDigit() || it == '+' || it == ' ' || it == '-' || it == '(' || it == ')' }
-                            val rawDigits = cleaned.filter { it.isDigit() }
-                            val ccDigits = effectiveCountryCode.filter { it.isDigit() }
-                            val maxDigits = PhoneAuthValidation.maxNationalDigits(effectiveCountryCode)
-                            val isPasteOrAutofill = input.length - uiState.nationalNumber.length > 1
-
-                            val normalized = when {
-                                cleaned.trimStart().startsWith("+") -> cleaned.take(18)
-                                isPasteOrAutofill &&
-                                    ccDigits.isNotEmpty() &&
-                                    rawDigits.startsWith(ccDigits) &&
-                                    rawDigits.length > maxDigits &&
-                                    rawDigits.length - ccDigits.length <= maxDigits ->
-                                    rawDigits.drop(ccDigits.length)
-                                rawDigits.length > maxDigits -> {
-                                    var seenDigits = 0
-                                    buildString {
-                                        for (ch in cleaned) {
-                                            if (ch.isDigit()) {
-                                                if (seenDigits < maxDigits) {
-                                                    append(ch)
-                                                    seenDigits++
-                                                }
-                                            } else if (ch != '+') {
-                                                append(ch)
-                                            }
-                                        }
-                                    }
-                                }
-                                else -> cleaned.replace("+", "")
+                            val normalized = if (cleaned.trimStart().startsWith("+")) {
+                                cleaned
+                            } else {
+                                cleaned.replace("+", "")
                             }
                             uiState = uiState.copy(nationalNumber = normalized, errorMessage = null)
                         },

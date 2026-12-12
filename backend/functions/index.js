@@ -9,6 +9,8 @@ const { getMessaging } = require("firebase-admin/messaging");
 initializeApp();
 
 const DATABASE_ID = "ai-studio-android-notebook-133f6e07-6997-46c4-952c-fcf16bb41549";
+const RTDB_URL = "https://gen-lang-client-0933769642-default-rtdb.asia-southeast1.firebasedatabase.app";
+const RTDB_INSTANCE = "gen-lang-client-0933769642-default-rtdb";
 const db = getFirestore(DATABASE_ID);
 
 /**
@@ -17,10 +19,13 @@ const db = getFirestore(DATABASE_ID);
  * Marks a user offline ONLY when all device connections are removed/disconnected.
  */
 exports.syncRtdbPresenceToFirestore = onValueWritten(
-  "/status/{uid}/connections/{sessionId}",
+  {
+    ref: "/status/{uid}/connections/{sessionId}",
+    instance: RTDB_INSTANCE,
+  },
   async (event) => {
     const uid = event.params.uid;
-    const snap = await getDatabase().ref(`/status/${uid}/connections`).get();
+    const snap = await getDatabase(RTDB_URL).ref(`/status/${uid}/connections`).get();
     const connections = snap.val() || {};
     const values = Object.values(connections).filter(Boolean);
 
@@ -87,7 +92,7 @@ exports.onSessionRevoked = onDocumentUpdated(
     const before = event.data.before.data();
     const after = event.data.after.data();
     if (!before?.revoked && after?.revoked) {
-      await getDatabase().ref(`/status/${event.params.uid}/connections/${event.params.sessionId}`).remove();
+      await getDatabase(RTDB_URL).ref(`/status/${event.params.uid}/connections/${event.params.sessionId}`).remove();
       if (after?.revokeAllAuthTokens === true) {
         await getAuth().revokeRefreshTokens(event.params.uid);
       }

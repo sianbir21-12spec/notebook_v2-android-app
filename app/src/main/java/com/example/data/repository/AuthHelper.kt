@@ -55,7 +55,7 @@ object PhoneAuthValidation {
         "1" to 10..10,
         "33" to 9..9,
         "44" to 9..10,
-        "49" to 10..11,
+        "49" to 5..11,
         "61" to 9..9,
         "81" to 9..10,
         "91" to 10..10
@@ -98,9 +98,10 @@ object PhoneAuthValidation {
     }
 
     private fun stripTrunkZero(ccDigits: String, nationalDigits: String): String {
+        val minLen = COUNTRY_NATIONAL_LENGTHS[ccDigits]?.first ?: 7
         if (ccDigits in TRUNK_ZERO_COUNTRIES && nationalDigits.startsWith("0")) {
             val stripped = nationalDigits.trimStart('0')
-            if (stripped.length >= 7) return stripped
+            if (stripped.length >= minLen) return stripped
         }
         return nationalDigits
     }
@@ -110,12 +111,14 @@ object PhoneAuthValidation {
         if (ccDigits.isEmpty()) return ""
 
         val trimmed = nationalNumber.trim()
-        if (trimmed.startsWith("+")) {
+        var numDigits = if (trimmed.startsWith("+")) {
             val fullDigits = trimmed.filter { it.isDigit() }
-            return if (fullDigits.isEmpty()) "" else "+$fullDigits"
+            if (fullDigits.isEmpty()) return ""
+            if (!fullDigits.startsWith(ccDigits)) return "+$fullDigits"
+            fullDigits.drop(ccDigits.length)
+        } else {
+            nationalNumber.filter { it.isDigit() }
         }
-
-        var numDigits = nationalNumber.filter { it.isDigit() }
         if (numDigits.isEmpty()) return ""
 
         numDigits = stripTrunkZero(ccDigits, numDigits)
@@ -123,11 +126,16 @@ object PhoneAuthValidation {
         val expectedRange = COUNTRY_NATIONAL_LENGTHS[ccDigits]
         val maxLen = expectedRange?.last ?: (15 - ccDigits.length)
         val minLen = expectedRange?.first ?: 7
-        if (numDigits.startsWith(ccDigits) &&
-            numDigits.length > maxLen &&
-            numDigits.length - ccDigits.length >= minLen
-        ) {
-            numDigits = stripTrunkZero(ccDigits, numDigits.drop(ccDigits.length))
+        if (numDigits.startsWith(ccDigits) && numDigits.length > maxLen) {
+            val afterDrop = stripTrunkZero(ccDigits, numDigits.drop(ccDigits.length))
+            val validStripped = if (expectedRange != null) {
+                afterDrop.length in expectedRange
+            } else {
+                afterDrop.length >= minLen
+            }
+            if (validStripped) {
+                numDigits = afterDrop
+            }
         }
 
         return if (numDigits.isEmpty()) "" else "+$ccDigits$numDigits"
@@ -145,7 +153,8 @@ object PhoneAuthValidation {
 
         val expectedRange = COUNTRY_NATIONAL_LENGTHS[ccDigits]
         if (expectedRange != null && e164.startsWith("+$ccDigits")) {
-            val nationalLen = e164.length - 1 - ccDigits.length
+            val nationalDigits = e164.drop(1 + ccDigits.length)
+            val nationalLen = nationalDigits.length
             if (nationalLen < expectedRange.first) {
                 val expectedText = if (expectedRange.first == expectedRange.last) {
                     "${expectedRange.first}"
@@ -155,7 +164,16 @@ object PhoneAuthValidation {
                 return "Too short for +$ccDigits (expected $expectedText digits, got $nationalLen)."
             }
             if (nationalLen > expectedRange.last) {
-                return "Too many digits for +$ccDigits (max ${expectedRange.last} local digits, got $nationalLen). Do not repeat the country code."
+                val strippedLen = if (nationalDigits.startsWith(ccDigits)) {
+                    nationalDigits.length - ccDigits.length
+                } else {
+                    -1
+                }
+                return if (strippedLen in expectedRange) {
+                    "Too many digits for +$ccDigits (max ${expectedRange.last} local digits, got $nationalLen). Do not repeat the country code."
+                } else {
+                    "Too many digits for +$ccDigits (max ${expectedRange.last} local digits, got $nationalLen). Please check your number."
+                }
             }
         } else {
             val totalDigits = e164.removePrefix("+").length

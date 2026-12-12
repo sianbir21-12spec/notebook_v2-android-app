@@ -67,7 +67,8 @@ class CampusMessagingService : FirebaseMessagingService() {
         } else {
             rawRoomId
         }
-        val alertId = data["id"]?.takeIf { it.isNotBlank() }?.hashCode()
+        val alertId = data["notificationId"]?.takeIf { it.isNotBlank() }?.hashCode()
+            ?: data["id"]?.takeIf { it.isNotBlank() }?.hashCode()
             ?: alertIdGen.incrementAndGet()
 
         serviceScope.launch {

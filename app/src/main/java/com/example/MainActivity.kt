@@ -3,6 +3,8 @@ package com.example
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.WindowManager
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -37,6 +39,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -50,6 +54,7 @@ import androidx.navigation.compose.rememberNavController
 import com.example.data.preferences.PreferencesRepository
 import com.example.data.repository.AdminRepository
 import com.example.data.repository.ChatRepository
+import com.example.data.repository.findHostActivity
 import com.example.data.repository.signOutCampusUser
 import com.example.ui.admin.AdminConsoleScreen
 import com.example.ui.arcade.ArcadeScreen
@@ -75,6 +80,7 @@ import kotlinx.coroutines.launch
 private const val ROUTE_CHAT = "chat"
 private const val ROUTE_ARCADE = "arcade"
 private const val ROUTE_ADMIN = "admin"
+private const val APP_LOCK_GRACE_PERIOD_MS = 15_000L
 
 class MainActivity : FragmentActivity() {
 
@@ -121,9 +127,18 @@ class MainActivity : FragmentActivity() {
 
     private fun extractDeepLink(intent: Intent?) {
         val type = intent?.getStringExtra(NotificationHelper.EXTRA_DEEP_LINK_TYPE)
+            ?: intent?.getStringExtra(NotificationHelper.EXTRA_FCM_DEEP_LINK_TYPE)
+        val peerUid = intent?.getStringExtra(NotificationHelper.EXTRA_DEEP_LINK_PEER_UID)
+            ?: intent?.getStringExtra(NotificationHelper.EXTRA_FCM_PEER_UID)
         val roomId = intent?.getStringExtra(NotificationHelper.EXTRA_DEEP_LINK_ROOM_ID)
+            ?: intent?.getStringExtra(NotificationHelper.EXTRA_FCM_DEEP_LINK_ROOM_ID)
+        val resolvedTarget = if (type == "dm" && !peerUid.isNullOrBlank()) {
+            peerUid
+        } else {
+            roomId ?: "general"
+        }
         if (!type.isNullOrBlank()) {
-            pendingDeepLink = type to (roomId ?: "general")
+            pendingDeepLink = type to resolvedTarget
         }
     }
 }
@@ -191,13 +206,6 @@ private fun AuthenticatedCampusApp(
         }
     )
 
-    // Attach app-level ProcessLifecycleOwner observer for reliable Away detection
-    DisposableEffect(viewModel) {
-        val lifecycle = ProcessLifecycleOwner.get().lifecycle
-        lifecycle.addObserver(viewModel.presenceTracker)
-        onDispose { lifecycle.removeObserver(viewModel.presenceTracker) }
-    }
-
     val isSyncing by viewModel.isSyncingUser.collectAsStateWithLifecycle()
     val syncError by viewModel.syncError.collectAsStateWithLifecycle()
     val currentUserProfile by viewModel.currentUserProfile.collectAsStateWithLifecycle()
@@ -211,9 +219,53 @@ private fun AuthenticatedCampusApp(
     val notificationPrefs by viewModel.notificationPrefs.collectAsStateWithLifecycle()
     val appLockState by viewModel.appLockState.collectAsStateWithLifecycle()
 
+    val hostActivity = remember(context) { context.findHostActivity() }
     var isAppUnlocked by remember(currentUserId) { mutableStateOf(false) }
+    var lastBackgroundedAtMs by remember(currentUserId) { mutableStateOf(0L) }
     var showProfileDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(appLockState.enabled, isAppUnlocked, hostActivity) {
+        val window = hostActivity?.window ?: return@LaunchedEffect
+        if (appLockState.enabled && !isAppUnlocked) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    // Attach app-level ProcessLifecycleOwner observer for reliable Away detection & App Lock re-locking with grace period
+    DisposableEffect(viewModel, appLockState.enabled, hostActivity) {
+        val lifecycle = ProcessLifecycleOwner.get().lifecycle
+        val lockObserver = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    if (appLockState.enabled) {
+                        lastBackgroundedAtMs = SystemClock.elapsedRealtime()
+                        hostActivity?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                }
+                Lifecycle.Event.ON_START -> {
+                    if (appLockState.enabled) {
+                        val bgAt = lastBackgroundedAtMs
+                        lastBackgroundedAtMs = 0L
+                        if (bgAt > 0L && (SystemClock.elapsedRealtime() - bgAt) >= APP_LOCK_GRACE_PERIOD_MS) {
+                            isAppUnlocked = false
+                        } else if (isAppUnlocked) {
+                            hostActivity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(viewModel.presenceTracker)
+        lifecycle.addObserver(lockObserver)
+        onDispose {
+            lifecycle.removeObserver(viewModel.presenceTracker)
+            lifecycle.removeObserver(lockObserver)
+        }
+    }
 
     LaunchedEffect(sessionRevoked) {
         if (sessionRevoked) {
@@ -225,15 +277,26 @@ private fun AuthenticatedCampusApp(
         }
     }
 
-    LaunchedEffect(pendingDeepLink, currentUserProfile) {
-        if (pendingDeepLink != null && currentUserProfile != null) {
+    LaunchedEffect(pendingDeepLink, currentUserProfile, appLockState.enabled, isAppUnlocked) {
+        val profile = currentUserProfile
+        if (pendingDeepLink != null &&
+            profile != null &&
+            !profile.banned &&
+            (!appLockState.enabled || isAppUnlocked)
+        ) {
             val (type, roomId) = pendingDeepLink
-            if (type == "arcade") {
-                navController.navigate(ROUTE_ARCADE) { launchSingleTop = true }
-            } else if (type == "security") {
-                showProfileDialog = true
-            } else {
-                viewModel.handleDeepLink(type, roomId)
+            when (type) {
+                "arcade" -> {
+                    navController.navigate(ROUTE_ARCADE) { launchSingleTop = true }
+                }
+                "security" -> {
+                    navController.popBackStack(ROUTE_CHAT, inclusive = false)
+                    showProfileDialog = true
+                }
+                else -> {
+                    navController.popBackStack(ROUTE_CHAT, inclusive = false)
+                    viewModel.handleDeepLink(type, roomId)
+                }
             }
             onConsumeDeepLink()
         }
@@ -242,7 +305,7 @@ private fun AuthenticatedCampusApp(
     if (appLockState.enabled && !isAppUnlocked) {
         AppLockScreen(
             appLockState = appLockState,
-            onVerifyPin = { candidate -> prefsRepo.verifyAndRecordAttempt(candidate) },
+            onVerifyPin = { candidate -> prefsRepo.verifyAndRecordAttemptResult(candidate) },
             onUnlocked = { isAppUnlocked = true },
             onSignOutRequested = {
                 signOutCampusUser(
@@ -252,6 +315,47 @@ private fun AuthenticatedCampusApp(
                 )
             }
         )
+        return
+    }
+
+    if (currentUserProfile?.banned == true) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                modifier = Modifier.widthIn(max = 420.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Account Suspended",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+                Text(
+                    text = "Your CampusConnect access has been suspended by campus staff. Protected channels, messages, and directories are disabled.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Button(
+                    onClick = {
+                        signOutCampusUser(
+                            credentialManager = credentialManager,
+                            scope = scope,
+                            beforeSignOut = { viewModel.prepareForSignOut() }
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Sign Out")
+                }
+            }
+        }
         return
     }
 
@@ -296,7 +400,7 @@ private fun AuthenticatedCampusApp(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Button(
-                        onClick = { viewModel.syncSignedInUser() },
+                        onClick = { viewModel.syncSignedInUser(forceRetry = true) },
                         modifier = Modifier.weight(1f)
                     ) {
                         Text("Retry")
@@ -359,8 +463,10 @@ private fun AuthenticatedCampusApp(
             onDismiss = { showProfileDialog = false },
             onSave = viewModel::updateMyFullProfile,
             onPhoneLinked = viewModel::onPhoneNumberLinked,
+            onPhoneUnlinked = viewModel::onPhoneNumberUnlinked,
             onRevokeSession = viewModel::revokeSession,
             onRevokeAllOtherSessions = viewModel::revokeAllOtherSessions,
+            onRevokeAllSessions = viewModel::revokeAllSessionsGlobally,
             onSignOut = {
                 showProfileDialog = false
                 signOutCampusUser(
@@ -381,8 +487,12 @@ private fun AuthenticatedCampusApp(
             onSelectTheme = viewModel::setThemeMode,
             onSelectBrightness = viewModel::setBrightnessMode,
             onUpdateNotificationPrefs = viewModel::setNotificationPrefs,
-            onConfigureAppLock = viewModel::configureAppLockPin,
+            onConfigureAppLock = { pin, bio ->
+                isAppUnlocked = true
+                viewModel.configureAppLockPin(pin, bio)
+            },
             onDisableAppLock = viewModel::disableAppLock,
+            onVerifyCurrentPin = { candidate -> prefsRepo.verifyAndRecordAttemptResult(candidate) },
             onDismiss = { showSettingsDialog = false }
         )
     }

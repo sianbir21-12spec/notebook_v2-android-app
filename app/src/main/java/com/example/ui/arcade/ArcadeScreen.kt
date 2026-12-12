@@ -90,6 +90,7 @@ fun ArcadeScreen(
     var searchQuery by remember { mutableStateOf("") }
     var activeGame by remember { mutableStateOf<ClassicGame?>(null) }
     var latestScore by remember { mutableIntStateOf(0) }
+    var bestBeforeRun by remember { mutableIntStateOf(0) }
     var gameSessionStartMs by remember { mutableLongStateOf(0L) }
     var selectedHubTab by remember { mutableIntStateOf(0) }
     var selectedLeaderboardGame by remember { mutableStateOf(ClassicGame.SNAKE) }
@@ -138,12 +139,11 @@ fun ArcadeScreen(
                     if (current != null && latestScore > 0) {
                         Button(
                             onClick = {
-                                val prevBest = bestFor(current, highScores)
                                 viewModel.shareArcadeScoreToChat(
                                     gameTitle = current.title,
                                     gameEmoji = current.emoji,
                                     score = latestScore,
-                                    isNewBest = latestScore >= prevBest
+                                    isNewBest = latestScore > bestBeforeRun && latestScore > 0
                                 )
                                 onBackToChat()
                             },
@@ -165,25 +165,33 @@ fun ArcadeScreen(
                     .padding(16.dp)
             ) {
                 val best = bestFor(runningGame, highScores)
-                val onScore: (Int) -> Unit = { sc ->
+                val onScoreChange: (Int) -> Unit = { sc ->
                     latestScore = sc
+                }
+                val onGameOver: (Int) -> Unit = { finalScore ->
+                    latestScore = finalScore
                     val elapsedMs = (System.currentTimeMillis() - gameSessionStartMs).coerceAtLeast(0L)
-                    viewModel.recordArcadeScore(runningGame.key, sc, elapsedMs)
+                    viewModel.recordArcadeScore(runningGame.key, finalScore, elapsedMs)
+                }
+                val onRestartRun: () -> Unit = {
+                    latestScore = 0
+                    bestBeforeRun = bestFor(runningGame, highScores)
+                    gameSessionStartMs = System.currentTimeMillis()
                 }
                 val onShare: (Int) -> Unit = { sc ->
                     viewModel.shareArcadeScoreToChat(
                         gameTitle = runningGame.title,
                         gameEmoji = runningGame.emoji,
                         score = sc,
-                        isNewBest = sc >= best
+                        isNewBest = sc > bestBeforeRun && sc > 0
                     )
                     onBackToChat()
                 }
                 when (runningGame) {
-                    ClassicGame.SNAKE -> SnakeGameView(best, onScore, onShare)
-                    ClassicGame.SPACE -> SpaceDefenderView(best, onScore, onShare)
-                    ClassicGame.FLAPPY -> FlappyCampusView(best, onScore, onShare)
-                    ClassicGame.BRICK -> BrickBreakerView(best, onScore, onShare)
+                    ClassicGame.SNAKE -> SnakeGameView(best, onScoreChange, onGameOver, onRestartRun, onShare)
+                    ClassicGame.SPACE -> SpaceDefenderView(best, onScoreChange, onGameOver, onRestartRun, onShare)
+                    ClassicGame.FLAPPY -> FlappyCampusView(best, onScoreChange, onGameOver, onRestartRun, onShare)
+                    ClassicGame.BRICK -> BrickBreakerView(best, onScoreChange, onGameOver, onRestartRun, onShare)
                 }
             }
         } else {
@@ -263,6 +271,7 @@ fun ArcadeScreen(
                                         .border(1.dp, palette.borderSubtle, RoundedCornerShape(18.dp))
                                         .clickable {
                                             latestScore = 0
+                                            bestBeforeRun = best
                                             gameSessionStartMs = System.currentTimeMillis()
                                             activeGame = game
                                         }
@@ -313,10 +322,11 @@ fun ArcadeScreen(
                                         Button(
                                             onClick = {
                                                 latestScore = 0
+                                                bestBeforeRun = best
                                                 gameSessionStartMs = System.currentTimeMillis()
                                                 activeGame = game
                                             },
-                                            modifier = Modifier.fillMaxWidth().height(44.dp)
+                                            modifier = Modifier.fillMaxWidth().height(48.dp)
                                         ) {
                                             Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                             Spacer(modifier = Modifier.width(6.dp))

@@ -47,7 +47,9 @@ private data class SpaceEnemy(val x: Float, val y: Float, val radius: Float, val
 @Composable
 fun SpaceDefenderView(
     bestScore: Int,
-    onScoreUpdate: (Int) -> Unit,
+    onScoreChange: (Int) -> Unit,
+    onGameOver: (Int) -> Unit,
+    onRestartRun: () -> Unit,
     onShareScore: (Int) -> Unit
 ) {
     val palette = LocalCampusPalette.current
@@ -70,6 +72,7 @@ fun SpaceDefenderView(
         score = 0
         lives = 3
         gameOver = false
+        onRestartRun()
     }
 
     LaunchedEffect(gameOver) {
@@ -105,7 +108,7 @@ fun SpaceDefenderView(
                         hitBulletIndices.add(bIdx)
                         hitEnemyIndices.add(eIdx)
                         score += 15
-                        onScoreUpdate(score)
+                        onScoreChange(score)
                     }
                 }
             }
@@ -115,10 +118,12 @@ fun SpaceDefenderView(
                 if (idx !in hitEnemyIndices) {
                     val hitPlayer = e.y >= 0.86f && abs(e.x - shipX) < (e.radius + 0.045f)
                     if (hitPlayer || e.y > 1.03f) {
-                        lives -= 1
-                        if (lives <= 0) {
-                            gameOver = true
-                            onScoreUpdate(score)
+                        if (!gameOver) {
+                            lives -= 1
+                            if (lives <= 0) {
+                                gameOver = true
+                                onGameOver(score)
+                            }
                         }
                     } else {
                         survivingEnemies.add(e)
@@ -170,17 +175,19 @@ fun SpaceDefenderView(
                 stars.forEach { (sx, sy, r) ->
                     drawCircle(
                         color = Color.White.copy(alpha = 0.45f),
-                        radius = r,
+                        radius = (size.width * 0.0032f) * r,
                         center = Offset(sx * size.width, sy * size.height)
                     )
                 }
 
-                // Bullets
+                // Bullets scaled proportionally to arena dimensions
+                val bulletW = size.width * 0.014f
+                val bulletH = size.height * 0.032f
                 bullets.forEach { b ->
                     drawRect(
                         color = Color(0xFF38BDF8),
-                        topLeft = Offset(b.x * size.width - 3f, b.y * size.height - 12f),
-                        size = Size(6f, 18f)
+                        topLeft = Offset(b.x * size.width - bulletW / 2f, b.y * size.height - bulletH / 2f),
+                        size = Size(bulletW, bulletH)
                     )
                 }
 
@@ -201,14 +208,16 @@ fun SpaceDefenderView(
                     )
                 }
 
-                // Player Starfighter
+                // Player Starfighter scaled to match collision hitbox (~0.045f)
                 val px = shipX * size.width
                 val py = 0.90f * size.height
+                val shipHalfW = size.width * 0.046f
+                val shipHalfH = size.height * 0.038f
                 val shipPath = Path().apply {
-                    moveTo(px, py - 24f)
-                    lineTo(px + 22f, py + 16f)
-                    lineTo(px, py + 8f)
-                    lineTo(px - 22f, py + 16f)
+                    moveTo(px, py - shipHalfH)
+                    lineTo(px + shipHalfW, py + shipHalfH * 0.85f)
+                    lineTo(px, py + shipHalfH * 0.35f)
+                    lineTo(px - shipHalfW, py + shipHalfH * 0.85f)
                     close()
                 }
                 drawPath(shipPath, color = Color(0xFF6366F1))

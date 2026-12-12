@@ -36,6 +36,17 @@ class AppLockCryptoTest {
     }
 
     @Test
+    fun `pbkdf2 verifier carries 0x00 format prefix and rejects corrupted payloads`() {
+        val record = AppLockCrypto.createPinRecord("2580", useKeystore = false)
+        val decoded = android.util.Base64.decode(record.wrappedVerifierBase64, android.util.Base64.NO_WRAP)
+        assertEquals(0x00.toByte(), decoded[0])
+        assertTrue(decoded.size > 1)
+
+        assertFalse(AppLockCrypto.verifyPin("2580", "not-valid-base64!", record.wrappedVerifierBase64, useKeystore = false))
+        assertFalse(AppLockCrypto.verifyPin("2580", record.saltBase64, "AAAA", useKeystore = false))
+    }
+
+    @Test
     fun `progressive lockout durations escalate after 5, 8, and 10 failed attempts`() {
         assertEquals(0L, AppLockCrypto.computeLockoutDurationMs(0))
         assertEquals(0L, AppLockCrypto.computeLockoutDurationMs(4))

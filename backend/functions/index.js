@@ -1,11 +1,15 @@
 const { onValueWritten } = require("firebase-functions/v2/database");
 const { onDocumentCreated, onDocumentUpdated } = require("firebase-functions/v2/firestore");
-const admin = require("firebase-admin");
+const { initializeApp } = require("firebase-admin/app");
+const { getAuth } = require("firebase-admin/auth");
+const { getDatabase } = require("firebase-admin/database");
+const { getFirestore, FieldValue, Timestamp } = require("firebase-admin/firestore");
+const { getMessaging } = require("firebase-admin/messaging");
 
-admin.initializeApp();
+initializeApp();
 
 const DATABASE_ID = "ai-studio-android-notebook-133f6e07-6997-46c4-952c-fcf16bb41549";
-const db = admin.firestore(DATABASE_ID);
+const db = getFirestore(DATABASE_ID);
 
 /**
  * 1. RTDB onDisconnect -> Firestore Presence Aggregator
@@ -16,7 +20,7 @@ exports.syncRtdbPresenceToFirestore = onValueWritten(
   "/status/{uid}/connections/{sessionId}",
   async (event) => {
     const uid = event.params.uid;
-    const snap = await admin.database().ref(`/status/${uid}/connections`).get();
+    const snap = await getDatabase().ref(`/status/${uid}/connections`).get();
     const connections = snap.val() || {};
     const values = Object.values(connections).filter(Boolean);
 
@@ -40,29 +44,39 @@ exports.syncRtdbPresenceToFirestore = onValueWritten(
         state: aggregatedState,
         visibility: showOnline ? "campus" : "hidden",
         activeConnectionCount: values.length,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
 
-    if (showLastSeen) {
-      await db.doc(`last_seen/${uid}`).set(
-        {
-          uid,
-          campusScope: "campus_default",
-          visibleToCampus: true,
-          lastActiveAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
-    }
+    const lastSeenVisible = showLastSeen && showOnline;
+    await db.doc(`last_seen/${uid}`).set(
+      lastSeenVisible
+        ? {
+            uid,
+            campusScope: "campus_default",
+            visibleToCampus: true,
+            lastActiveAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          }
+        : {
+            uid,
+            campusScope: "campus_default",
+            visibleToCampus: false,
+            lastActiveAt: Timestamp.fromMillis(0),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+      { merge: true }
+    );
   }
 );
 
 /**
- * 2. Server-Side Firebase Auth Token Revocation on Session Revocation
- * Revokes refresh tokens when a user revokes an active session so stolen JWTs cannot persist.
+ * 2. Scoped Session Cleanup & Explicit Global Firebase Auth Token Revocation
+ * Always removes the revoked session's RTDB presence node.
+ * Only calls getAuth().revokeRefreshTokens(uid) when revokeAllAuthTokens === true
+ * (emergency "Revoke All Sessions" action), so revoking a single inactive device
+ * does not log out the user's current active device.
  */
 exports.onSessionRevoked = onDocumentUpdated(
   {
@@ -73,8 +87,10 @@ exports.onSessionRevoked = onDocumentUpdated(
     const before = event.data.before.data();
     const after = event.data.after.data();
     if (!before?.revoked && after?.revoked) {
-      await admin.auth().revokeRefreshTokens(event.params.uid);
-      await admin.database().ref(`/status/${event.params.uid}/connections/${event.params.sessionId}`).remove();
+      await getDatabase().ref(`/status/${event.params.uid}/connections/${event.params.sessionId}`).remove();
+      if (after?.revokeAllAuthTokens === true) {
+        await getAuth().revokeRefreshTokens(event.params.uid);
+      }
     }
   }
 );
@@ -93,29 +109,53 @@ exports.sendDmPushNotification = onDocumentCreated(
     const recipientUid = msg.participantUids.find((u) => u !== msg.senderUid);
     if (!recipientUid) return;
 
+    const prefsSnap = await db.doc(`users/${recipientUid}/private/preferences`).get();
+    const allowDmPush = prefsSnap.exists ? prefsSnap.data().notifyDirectMessages !== false : true;
+    if (!allowDmPush) return;
+
     const sessionsSnap = await db
       .collection(`users/${recipientUid}/sessions`)
       .where("revoked", "==", false)
       .get();
 
-    const tokens = sessionsSnap.docs
-      .map((d) => d.data().fcmToken)
-      .filter((t) => typeof t === "string" && t.length > 0);
+    const sessionTokenPairs = sessionsSnap.docs
+      .map((d) => ({ ref: d.ref, token: d.data().fcmToken }))
+      .filter((item) => typeof item.token === "string" && item.token.length > 0);
 
-    if (tokens.length === 0) return;
+    if (sessionTokenPairs.length === 0) return;
 
     const title = `DM from ${msg.senderName || "Classmate"}`;
     const body = (msg.content || "Sent a photo").slice(0, 140);
 
-    await admin.messaging().sendEachForMulticast({
-      tokens,
+    const response = await getMessaging().sendEachForMulticast({
+      tokens: sessionTokenPairs.map((item) => item.token),
       notification: { title, body },
       data: {
         category: "dm",
         deepLinkType: "dm",
         deepLinkRoomId: event.params.dmId,
         peerUid: msg.senderUid,
+        messageId: event.params.messageId,
+        notificationId: `dm_${event.params.messageId}`,
       },
     });
+
+    const cleanupWrites = [];
+    response.responses.forEach((res, idx) => {
+      if (!res.success && res.error) {
+        const code = res.error.code || "";
+        if (code === "messaging/registration-token-not-registered" || code === "messaging/invalid-registration-token") {
+          cleanupWrites.push(
+            sessionTokenPairs[idx].ref.update({
+              fcmToken: "",
+              updatedAt: FieldValue.serverTimestamp(),
+            })
+          );
+        }
+      }
+    });
+    if (cleanupWrites.length > 0) {
+      await Promise.all(cleanupWrites);
+    }
   }
 );

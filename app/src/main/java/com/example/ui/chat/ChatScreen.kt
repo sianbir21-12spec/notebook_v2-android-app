@@ -72,10 +72,12 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -155,6 +157,7 @@ fun ChatScreen(
     val classmatesState by viewModel.classmatesState.collectAsStateWithLifecycle()
     val presenceMap by viewModel.presenceMap.collectAsStateWithLifecycle()
     val lastSeenMap by viewModel.lastSeenMap.collectAsStateWithLifecycle()
+    val dmPoliciesMap by viewModel.dmPoliciesMap.collectAsStateWithLifecycle()
     val studyGroupFilter by viewModel.studyGroupFilter.collectAsStateWithLifecycle()
     val activeRoom by viewModel.activeRoom.collectAsStateWithLifecycle()
     val messagesState by viewModel.activeMessagesState.collectAsStateWithLifecycle()
@@ -170,6 +173,10 @@ fun ChatScreen(
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val notifications by viewModel.notifications.collectAsStateWithLifecycle()
     val unreadNotifCount by viewModel.unreadNotificationCount.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
+    val currentSessionId by viewModel.currentSessionId.collectAsStateWithLifecycle()
+    val activeRoomReactions by viewModel.activeRoomReactions.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -257,6 +264,7 @@ fun ChatScreen(
                 classmates = classmates,
                 presenceMap = presenceMap,
                 lastSeenMap = lastSeenMap,
+                dmPoliciesMap = dmPoliciesMap,
                 studyGroupFilter = studyGroupFilter,
                 activeRoom = activeRoom,
                 channelUnreads = channelUnreads,
@@ -330,6 +338,10 @@ fun ChatScreen(
                     val isLockedForUser = (activeChannel?.locked == true) && !isStaff
                     val isMuted = currentUser?.muted == true
                     val isBanned = currentUser?.banned == true
+                    val isSessionPending = currentSessionId.isBlank()
+                    val dmBlockedByOptOut = (activeRoom is ActiveRoom.DirectMessageRoom) &&
+                        !isStaff &&
+                        (dmPoliciesMap[(activeRoom as ActiveRoom.DirectMessageRoom).peerUid] == false)
 
                     ChatComposerSection(
                         composerText = composerText,
@@ -342,11 +354,13 @@ fun ChatScreen(
                             dmPeer != null -> stringResource(R.string.dm_placeholder, dmPeer.name)
                             else -> "Type a message…"
                         },
-                        isDisabled = isLockedForUser || isMuted || isBanned,
+                        isDisabled = isLockedForUser || isMuted || isBanned || dmBlockedByOptOut || isSessionPending,
                         disabledReason = when {
                             isBanned -> stringResource(R.string.banned_notice)
                             isMuted -> stringResource(R.string.muted_notice)
                             isLockedForUser -> stringResource(R.string.channel_locked_notice)
+                            dmBlockedByOptOut -> "This classmate is not accepting new direct messages."
+                            isSessionPending -> "Connecting secure session…"
                             else -> null
                         },
                         showEmojiPicker = showEmojiPicker,
@@ -385,23 +399,39 @@ fun ChatScreen(
                     val messageListState = rememberLazyListState()
                     val msgs = (messagesState as? UiState.Success)?.data ?: emptyList()
                     var lastScrolledRoom by remember { mutableStateOf("") }
+                    var lastKnownCount by remember(activeRoom.roomId) { mutableIntStateOf(0) }
 
-                    LaunchedEffect(msgs.size, activeRoom.roomId, scrollToMessageId) {
-                        val jumpId = scrollToMessageId
-                        if (!jumpId.isNullOrBlank()) {
-                            val idx = msgs.indexOfFirst { it.id == jumpId }
-                            if (idx >= 0) {
-                                messageListState.animateScrollToItem(idx)
-                                scrollToMessageId = null
-                                return@LaunchedEffect
-                            }
+                    LaunchedEffect(scrollToMessageId, messagesState, activeRoom.roomId) {
+                        val jumpId = scrollToMessageId ?: return@LaunchedEffect
+                        val loaded = (messagesState as? UiState.Success)?.data ?: return@LaunchedEffect
+                        val idx = loaded.indexOfFirst { it.id == jumpId }
+                        if (idx >= 0) {
+                            lastScrolledRoom = activeRoom.roomId
+                            lastKnownCount = loaded.size
+                            messageListState.animateScrollToItem(idx + 1)
+                            scrollToMessageId = null
+                        } else {
+                            scrollToMessageId = null
+                            snackbarHostState.showSnackbar("Target message is outside the loaded window.")
                         }
+                    }
+
+                    LaunchedEffect(msgs.size, activeRoom.roomId) {
+                        if (scrollToMessageId != null) return@LaunchedEffect
                         if (msgs.isNotEmpty()) {
                             if (lastScrolledRoom != activeRoom.roomId) {
                                 lastScrolledRoom = activeRoom.roomId
-                                messageListState.scrollToItem(msgs.size - 1)
+                                lastKnownCount = msgs.size
+                                messageListState.scrollToItem(msgs.size)
+                            } else if (msgs.size > lastKnownCount) {
+                                val lastVisible = messageListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                                val nearBottom = lastVisible >= (msgs.size - 3)
+                                lastKnownCount = msgs.size
+                                if (nearBottom) {
+                                    messageListState.animateScrollToItem(msgs.size)
+                                }
                             } else {
-                                messageListState.animateScrollToItem(msgs.size - 1)
+                                lastKnownCount = msgs.size
                             }
                         }
                     }
@@ -478,11 +508,18 @@ fun ChatScreen(
                                         item { Spacer(modifier = Modifier.height(6.dp)) }
                                         items(state.data, key = { it.id }) { msg ->
                                             val senderProfile = classmates.firstOrNull { it.uid == msg.senderUid }
+                                            val senderAvatarUrl = senderProfile?.picture?.takeIf { it.isNotBlank() } ?: msg.senderPicture
                                             val senderPresence = senderProfile?.let {
                                                 resolveEffectivePresence(presenceMap[it.uid], lastSeenMap[it.uid], it)
                                             }
+                                            val mergedReactions = activeRoomReactions[msg.id].orEmpty()
+                                                .ifEmpty { msg.reactions }
+                                            val actionsEnabled = currentSessionId.isNotBlank()
                                             ChatMessageCard(
                                                 message = msg,
+                                                senderAvatarUrl = senderAvatarUrl,
+                                                reactions = mergedReactions,
+                                                actionsEnabled = actionsEnabled,
                                                 currentUser = currentUser,
                                                 senderPresenceState = senderPresence?.state,
                                                 palette = palette,
@@ -560,14 +597,15 @@ fun ChatScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
+                        val sessionActive = currentSessionId.isNotBlank()
                         QUICK_EMOJIS.forEach { emoji ->
                             Surface(
                                 color = palette.surfaceCard,
                                 shape = CircleShape,
                                 modifier = Modifier
-                                    .size(44.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
-                                    .clickable {
+                                    .clickable(enabled = sessionActive) {
                                         viewModel.toggleReaction(selectedMsg, emoji)
                                         actionTargetMessage = null
                                     }
@@ -650,7 +688,9 @@ fun ChatScreen(
 
     if (showSearchDialog) {
         BoundedSearchDialog(
-            onSearch = viewModel::searchLoadedScope,
+            query = searchQuery,
+            results = searchResults,
+            onQueryChange = viewModel::updateSearchQuery,
             onSelectResult = { res ->
                 if (res.roomType == "dm" && !res.peerUid.isNullOrBlank()) {
                     viewModel.openDirectMessage(res.peerUid)
@@ -661,7 +701,10 @@ fun ChatScreen(
                     scrollToMessageId = res.messageId
                 }
             },
-            onDismiss = { showSearchDialog = false }
+            onDismiss = {
+                viewModel.updateSearchQuery("")
+                showSearchDialog = false
+            }
         )
     }
 
@@ -948,6 +991,9 @@ private fun EmptyRoomPlaceholder(
 @Composable
 private fun ChatMessageCard(
     message: ChatMessage,
+    senderAvatarUrl: String,
+    reactions: Map<String, List<String>>,
+    actionsEnabled: Boolean,
     currentUser: UserProfile?,
     senderPresenceState: PresenceState?,
     palette: com.example.ui.theme.CampusPalette,
@@ -976,7 +1022,7 @@ private fun ChatMessageCard(
                 else palette.borderSubtle,
                 shape = RoundedCornerShape(16.dp)
             )
-            .clickable(onClick = onOpenActions)
+            .clickable(enabled = actionsEnabled, onClick = onOpenActions)
     ) {
         Row(
             modifier = Modifier.padding(12.dp),
@@ -984,7 +1030,7 @@ private fun ChatMessageCard(
         ) {
             CampusAvatar(
                 name = message.senderName,
-                pictureUrl = message.senderPicture,
+                pictureUrl = senderAvatarUrl,
                 presenceState = senderPresenceState,
                 size = 38.dp,
                 modifier = Modifier.clickable { onAuthorClick(message.senderUid) }
@@ -1028,13 +1074,14 @@ private fun ChatMessageCard(
                     }
                     IconButton(
                         onClick = onOpenActions,
-                        modifier = Modifier.size(32.dp)
+                        enabled = actionsEnabled,
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.AddReaction,
                             contentDescription = "Message actions",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
@@ -1102,32 +1149,33 @@ private fun ChatMessageCard(
                     )
                 }
 
-                if (message.reactions.isNotEmpty()) {
+                if (reactions.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(8.dp))
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        message.reactions.forEach { (emoji, uids) ->
+                        reactions.forEach { (emoji, uids) ->
                             val reactedByMe = currentUser?.uid in uids
                             Surface(
                                 color = if (reactedByMe) MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
                                 else palette.surfaceCard,
                                 shape = RoundedCornerShape(999.dp),
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .clip(RoundedCornerShape(999.dp))
                                     .border(
                                         width = 1.dp,
                                         color = if (reactedByMe) MaterialTheme.colorScheme.primary else palette.borderSubtle,
                                         shape = RoundedCornerShape(999.dp)
                                     )
-                                    .clickable { onToggleReaction(emoji) }
+                                    .clickable(enabled = actionsEnabled) { onToggleReaction(emoji) }
                             ) {
                                 Text(
                                     text = "$emoji ${uids.size}",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                 )
                             }
                         }
@@ -1215,8 +1263,8 @@ private fun ChatComposerSection(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    IconButton(onClick = onCancelReplyOrEdit, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Cancel reply or edit", modifier = Modifier.size(18.dp))
+                    IconButton(onClick = onCancelReplyOrEdit, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Cancel reply or edit", modifier = Modifier.size(20.dp))
                     }
                 }
             }
@@ -1296,7 +1344,7 @@ private fun ChatComposerSection(
                                 color = palette.surfaceCard,
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier
-                                    .size(40.dp)
+                                    .size(48.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .clickable { onInsertEmoji(emoji) }
                             ) {
@@ -1453,7 +1501,8 @@ private fun FormatChip(label: String, onClick: () -> Unit) {
         color = palette.surfaceCard,
         shape = RoundedCornerShape(8.dp),
         modifier = Modifier
-            .padding(horizontal = 3.dp)
+            .minimumInteractiveComponentSize()
+            .padding(horizontal = 2.dp)
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
     ) {
@@ -1461,7 +1510,7 @@ private fun FormatChip(label: String, onClick: () -> Unit) {
             text = label,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
         )
     }
 }

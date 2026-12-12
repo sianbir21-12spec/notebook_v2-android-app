@@ -114,11 +114,25 @@
         "fcmToken": { "type": "string" },
         "revoked": { "type": "boolean" },
         "revokedAt": { "type": "string", "format": "date-time" },
+        "revokeAllAuthTokens": { "type": "boolean" },
         "lastActiveAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["sessionId", "uid", "deviceName", "platform", "appVersion", "revoked", "lastActiveAt", "createdAt", "updatedAt"]
+    },
+    "DmPolicy": {
+      "title": "DmPolicy",
+      "description": "Campus-readable DM opt-out policy enforced by Firestore rules on new DM threads and messages.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "allowDmFromClassmates": { "type": "boolean" },
+        "campusScope": { "type": "string", "enum": ["campus_default"] },
+        "sessionId": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "allowDmFromClassmates", "campusScope", "sessionId", "updatedAt"]
     },
     "NotificationItem": {
       "title": "NotificationItem",
@@ -214,9 +228,22 @@
         "name": { "type": "string" },
         "active": { "type": "boolean" },
         "participantUids": { "type": "array" },
+        "sessionId": { "type": "string" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["uid", "name", "active", "updatedAt"]
+      "required": ["uid", "name", "active", "sessionId", "updatedAt"]
+    },
+    "MessageReaction": {
+      "title": "MessageReaction",
+      "description": "Per-user reaction document stored under messages/{messageId}/reactions/{userId}.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "emojis": { "type": "array" },
+        "sessionId": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "emojis", "sessionId", "updatedAt"]
     },
     "DmThread": {
       "title": "DmThread",
@@ -226,6 +253,7 @@
         "participantUids": { "type": "array" },
         "lastMessagePreview": { "type": "string" },
         "lastSenderUid": { "type": "string" },
+        "lastMessageId": { "type": "string" },
         "sessionId": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -288,9 +316,17 @@
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Public campus member profiles, class metadata, and moderation flags."
     },
-    "/users/{userId}/private/{docId}": {
+    "/users/{userId}/private/info": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },
-      "description": "Physically isolated PII ('info') and private privacy/notification preferences ('preferences')."
+      "description": "Physically isolated PII ('info') restricted to account owner and staff admins."
+    },
+    "/users/{userId}/private/preferences": {
+      "schema": { "$ref": "#/entities/UserPrivatePreferences" },
+      "description": "Physically isolated user privacy and notification settings restricted to owner."
+    },
+    "/dm_policies/{userId}": {
+      "schema": { "$ref": "#/entities/DmPolicy" },
+      "description": "Campus-readable DM opt-out policy enforcing allowDmFromClassmates in security rules."
     },
     "/users/{userId}/sessions/{sessionId}": {
       "schema": { "$ref": "#/entities/DeviceSession" },
@@ -328,6 +364,10 @@
       "schema": { "$ref": "#/entities/ChatMessage" },
       "description": "Messages posted inside a school channel."
     },
+    "/channels/{channelId}/messages/{messageId}/reactions/{userId}": {
+      "schema": { "$ref": "#/entities/MessageReaction" },
+      "description": "Per-user emoji reactions on a channel message."
+    },
     "/channels/{channelId}/typing/{userId}": {
       "schema": { "$ref": "#/entities/TypingStatus" },
       "description": "Active typing indicators inside a channel."
@@ -339,6 +379,10 @@
     "/dm_threads/{dmId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
       "description": "Private 1-on-1 direct messages scoped to participantUids."
+    },
+    "/dm_threads/{dmId}/messages/{messageId}/reactions/{userId}": {
+      "schema": { "$ref": "#/entities/MessageReaction" },
+      "description": "Per-user emoji reactions on a direct message."
     },
     "/dm_threads/{dmId}/typing/{userId}": {
       "schema": { "$ref": "#/entities/TypingStatus" },

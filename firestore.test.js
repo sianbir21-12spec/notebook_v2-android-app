@@ -20,6 +20,22 @@ function tsNowMinus(ms = 2000) {
   return new Date(Date.now() - ms);
 }
 
+async function seedActiveSession(db, uid, sessionId, now = tsNowMinus(5000)) {
+  await assertSucceeds(
+    db.collection("users").doc(uid).collection("sessions").doc(sessionId).set({
+      sessionId,
+      uid,
+      deviceName: `Device ${sessionId}`,
+      platform: "android",
+      appVersion: "2.0",
+      revoked: false,
+      lastActiveAt: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+}
+
 before(async () => {
   const rules = fs.readFileSync("./firestore.rules", "utf8");
   testEnv = await initializeTestEnvironment({
@@ -135,6 +151,21 @@ test("User profile creation, PII isolation, and role escalation blocks", async (
       updatedAt: now,
     })
   );
+  await assertSucceeds(
+    bobDb.collection("users").doc(BOB_UID).set({
+      uid: BOB_UID,
+      name: "Bob",
+      picture: "",
+      status: "online",
+      role: "student",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
 
   // Owner updates name/status cleanly, cannot escalate role or unmute self
   await assertSucceeds(
@@ -244,6 +275,21 @@ test("Channels, channel messages, locks, mute, reactions, and Kotlin query parit
     })
   );
   await assertSucceeds(
+    bobDb.collection("users").doc(BOB_UID).set({
+      uid: BOB_UID,
+      name: "Bob",
+      picture: "",
+      status: "online",
+      role: "student",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
     aliceDb.collection("channels").doc("general").set({
       slug: "general",
       name: "general",
@@ -256,6 +302,13 @@ test("Channels, channel messages, locks, mute, reactions, and Kotlin query parit
       updatedAt: now,
     })
   );
+
+  const sidOwner = "sess_owner_1";
+  const sidAlice = "sess_alice_1";
+  const sidBob = "sess_bob_1";
+  await seedActiveSession(ownerDb, OWNER_UID, sidOwner, now);
+  await seedActiveSession(aliceDb, ALICE_UID, sidAlice, now);
+  await seedActiveSession(bobDb, BOB_UID, sidBob, now);
 
   // Student cannot create arbitrary custom channel slug
   await assertFails(
@@ -272,7 +325,7 @@ test("Channels, channel messages, locks, mute, reactions, and Kotlin query parit
     })
   );
 
-  // Valid channel message without @DocumentId "id" key
+  // Valid channel message with active sessionId and without @DocumentId "id" key
   await assertSucceeds(
     aliceDb.collection("channels").doc("general").collection("messages").doc("msg_1").set({
       roomId: "general",
@@ -285,6 +338,7 @@ test("Channels, channel messages, locks, mute, reactions, and Kotlin query parit
       pinned: false,
       reactions: {},
       seenBy: [ALICE_UID],
+      sessionId: sidAlice,
       createdAt: now,
       updatedAt: now,
     })
@@ -304,6 +358,7 @@ test("Channels, channel messages, locks, mute, reactions, and Kotlin query parit
       pinned: false,
       reactions: {},
       seenBy: [ALICE_UID],
+      sessionId: sidAlice,
       createdAt: new Date(Date.now() + 60000),
       updatedAt: now,
     })
@@ -315,11 +370,63 @@ test("Channels, channel messages, locks, mute, reactions, and Kotlin query parit
   );
   await assertFails(bobDb.collection("channels").doc("general").collection("messages").get());
 
-  // Reaction & seenBy updates succeed
-  await assertSucceeds(
+  // Reaction map mutation on message doc itself is now rejected; reactions live in subcollection
+  await assertFails(
     bobDb.collection("channels").doc("general").collection("messages").doc("msg_1").update({
       reactions: { "👍": [BOB_UID] },
+      sessionId: sidBob,
       updatedAt: tsNowMinus(500),
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("channels").doc("general").collection("messages").doc("msg_1")
+      .collection("reactions").doc(BOB_UID).set({
+        uid: BOB_UID,
+        emojis: ["👍"],
+        sessionId: sidBob,
+        updatedAt: tsNowMinus(500),
+      })
+  );
+
+  // Monotonic seenBy: Bob can append himself, cannot remove Alice or forge another UID
+  await assertFails(
+    bobDb.collection("channels").doc("general").collection("messages").doc("msg_1").update({
+      seenBy: [BOB_UID],
+      sessionId: sidBob,
+      updatedAt: tsNowMinus(480),
+    })
+  );
+  await assertFails(
+    bobDb.collection("channels").doc("general").collection("messages").doc("msg_1").update({
+      seenBy: [ALICE_UID, BOB_UID, "forged_uid"],
+      sessionId: sidBob,
+      updatedAt: tsNowMinus(480),
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("channels").doc("general").collection("messages").doc("msg_1").update({
+      seenBy: [ALICE_UID, BOB_UID],
+      sessionId: sidBob,
+      updatedAt: tsNowMinus(480),
+    })
+  );
+
+  // Sender impersonation (wrong senderName or senderRole) is rejected
+  await assertFails(
+    aliceDb.collection("channels").doc("general").collection("messages").doc("msg_impersonate").set({
+      roomId: "general",
+      roomType: "channel",
+      senderUid: ALICE_UID,
+      senderName: "Principal Skinner",
+      senderPicture: "",
+      senderRole: "admin",
+      content: "Fake admin",
+      pinned: false,
+      reactions: {},
+      seenBy: [ALICE_UID],
+      sessionId: sidAlice,
+      createdAt: tsNowMinus(450),
+      updatedAt: tsNowMinus(450),
     })
   );
 
@@ -342,6 +449,7 @@ test("Channels, channel messages, locks, mute, reactions, and Kotlin query parit
       pinned: false,
       reactions: {},
       seenBy: [ALICE_UID],
+      sessionId: sidAlice,
       createdAt: tsNowMinus(200),
       updatedAt: tsNowMinus(200),
     })
@@ -358,6 +466,7 @@ test("Channels, channel messages, locks, mute, reactions, and Kotlin query parit
       pinned: true,
       reactions: {},
       seenBy: [OWNER_UID],
+      sessionId: sidOwner,
       createdAt: tsNowMinus(200),
       updatedAt: tsNowMinus(200),
     })
@@ -371,6 +480,42 @@ test("Direct messages: full creation, existence check, reply, seenBy, and outsid
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
   const charlieDb = testEnv.authenticatedContext("charlie_outsider").firestore();
 
+  const sidAlice = "sess_alice_dm";
+  const sidBob = "sess_bob_dm";
+  await seedActiveSession(aliceDb, ALICE_UID, sidAlice, now);
+  await seedActiveSession(bobDb, BOB_UID, sidBob, now);
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      name: "Alice",
+      picture: "",
+      status: "online",
+      role: "student",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("users").doc(BOB_UID).set({
+      uid: BOB_UID,
+      name: "Bob",
+      picture: "",
+      status: "online",
+      role: "student",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
   // Mirror ChatRepository.sendDmMessage: check threadRef.get() BEFORE thread exists
   const preCheck = await assertSucceeds(aliceDb.collection("dm_threads").doc(dmId).get());
   if (preCheck.exists) throw new Error("Expected dm_thread not to exist yet");
@@ -380,6 +525,8 @@ test("Direct messages: full creation, existence check, reply, seenBy, and outsid
       participantUids: [ALICE_UID, BOB_UID],
       lastMessagePreview: "Hey Bob!",
       lastSenderUid: ALICE_UID,
+      lastMessageId: "dm_msg_1",
+      sessionId: sidAlice,
       createdAt: now,
       updatedAt: now,
     })
@@ -398,17 +545,20 @@ test("Direct messages: full creation, existence check, reply, seenBy, and outsid
       reactions: {},
       seenBy: [ALICE_UID],
       participantUids: [ALICE_UID, BOB_UID],
+      sessionId: sidAlice,
       createdAt: now,
       updatedAt: now,
     })
   );
 
-  // Bob reads existing thread, replies, and Alice marks seenBy
+  // Bob reads existing thread, replies, reacts in subcollection, and Alice marks seenBy
   await assertSucceeds(bobDb.collection("dm_threads").doc(dmId).get());
   await assertSucceeds(
     bobDb.collection("dm_threads").doc(dmId).update({
       lastMessagePreview: "Hey Alice!",
       lastSenderUid: BOB_UID,
+      lastMessageId: "dm_msg_2",
+      sessionId: sidBob,
       updatedAt: tsNowMinus(1500),
     })
   );
@@ -425,13 +575,28 @@ test("Direct messages: full creation, existence check, reply, seenBy, and outsid
       reactions: {},
       seenBy: [BOB_UID],
       participantUids: [ALICE_UID, BOB_UID],
+      sessionId: sidBob,
       createdAt: tsNowMinus(1500),
       updatedAt: tsNowMinus(1500),
     })
   );
   await assertSucceeds(
+    bobDb.collection("dm_threads").doc(dmId).collection("messages").doc("dm_msg_1")
+      .collection("reactions").doc(BOB_UID).set({
+        uid: BOB_UID,
+        emojis: ["❤️"],
+        sessionId: sidBob,
+        updatedAt: tsNowMinus(1200),
+      })
+  );
+  await assertFails(
+    charlieDb.collection("dm_threads").doc(dmId).collection("messages").doc("dm_msg_1")
+      .collection("reactions").get()
+  );
+  await assertSucceeds(
     aliceDb.collection("dm_threads").doc(dmId).collection("messages").doc("dm_msg_2").update({
       seenBy: [BOB_UID, ALICE_UID],
+      sessionId: sidAlice,
       updatedAt: tsNowMinus(500),
     })
   );
@@ -461,6 +626,37 @@ test("Admin broadcasts and immutable audit logs", async () => {
     email_verified: true,
   }).firestore();
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+
+  await assertSucceeds(
+    ownerDb.collection("users").doc(OWNER_UID).set({
+      uid: OWNER_UID,
+      name: "Admin",
+      picture: "",
+      status: "online",
+      role: "admin",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      name: "Alice",
+      picture: "",
+      status: "online",
+      role: "student",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
 
   // Pre-existence checks on non-existent broadcast and custom channel must succeed cleanly
   await assertSucceeds(aliceDb.collection("broadcasts").doc("active").get());
@@ -551,6 +747,21 @@ test("Physically separated privacy: PII, preferences, hidden presence, and hidde
       updatedAt: now,
     })
   );
+  await assertSucceeds(
+    bobDb.collection("users").doc(BOB_UID).set({
+      uid: BOB_UID,
+      name: "Bob",
+      picture: "",
+      status: "online",
+      role: "student",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
 
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("private").doc("info").set({
@@ -578,6 +789,11 @@ test("Physically separated privacy: PII, preferences, hidden presence, and hidde
     })
   );
 
+  const sidAlice = "sess_alice_priv";
+  const sidBob = "sess_bob_priv";
+  await seedActiveSession(aliceDb, ALICE_UID, sidAlice, now);
+  await seedActiveSession(bobDb, BOB_UID, sidBob, now);
+
   // Alice sets presence visibility = "hidden" and last_seen visibleToCampus = false
   await assertSucceeds(
     aliceDb.collection("presence").doc(ALICE_UID).set({
@@ -587,6 +803,7 @@ test("Physically separated privacy: PII, preferences, hidden presence, and hidde
       availability: "studying",
       visibility: "hidden",
       activeConnectionCount: 0,
+      sessionId: sidAlice,
       updatedAt: now,
     })
   );
@@ -596,6 +813,7 @@ test("Physically separated privacy: PII, preferences, hidden presence, and hidde
       campusScope: "campus_default",
       visibleToCampus: false,
       lastActiveAt: now,
+      sessionId: sidAlice,
       updatedAt: now,
     })
   );
@@ -609,6 +827,7 @@ test("Physically separated privacy: PII, preferences, hidden presence, and hidde
       availability: "available",
       visibility: "campus",
       activeConnectionCount: 1,
+      sessionId: sidBob,
       updatedAt: now,
     })
   );
@@ -618,6 +837,7 @@ test("Physically separated privacy: PII, preferences, hidden presence, and hidde
       campusScope: "campus_default",
       visibleToCampus: true,
       lastActiveAt: now,
+      sessionId: sidBob,
       updatedAt: now,
     })
   );
@@ -680,6 +900,21 @@ test("Multi-device presence connections and irreversible session revocation enfo
     aliceDb.collection("users").doc(ALICE_UID).set({
       uid: ALICE_UID,
       name: "Alice",
+      picture: "",
+      status: "online",
+      role: "student",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("users").doc(BOB_UID).set({
+      uid: BOB_UID,
+      name: "Bob",
       picture: "",
       status: "online",
       role: "student",
@@ -776,12 +1011,15 @@ test("Multi-device presence connections and irreversible session revocation enfo
     })
   );
 
-  // Irreversible: cannot flip revoked back from true -> false
+  // Irreversible: cannot flip revoked back from true -> false, and cannot delete revoked session to recreate it
   await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).collection("sessions").doc(sid1).update({
       revoked: false,
       updatedAt: tsNowMinus(500),
     })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("sessions").doc(sid1).delete()
   );
 
   // Revoked sid1 is BLOCKED at Firestore Rules on protected writes:
@@ -836,12 +1074,25 @@ test("Multi-device presence connections and irreversible session revocation enfo
     })
   );
 
-  // Bob can still react to Alice's earlier message without touching Alice's revoked sessionId
+  // Bob needs an active sessionId to react to Alice's earlier message in reactions subcollection
+  const sidBob = "sess_bob_react";
+  await seedActiveSession(bobDb, BOB_UID, sidBob, now);
+  await assertFails(
+    bobDb.collection("channels").doc("general").collection("messages").doc("msg_s1")
+      .collection("reactions").doc(BOB_UID).set({
+        uid: BOB_UID,
+        emojis: ["🔥"],
+        updatedAt: tsNowMinus(200),
+      })
+  );
   await assertSucceeds(
-    bobDb.collection("channels").doc("general").collection("messages").doc("msg_s1").update({
-      reactions: { "🔥": [BOB_UID] },
-      updatedAt: tsNowMinus(200),
-    })
+    bobDb.collection("channels").doc("general").collection("messages").doc("msg_s1")
+      .collection("reactions").doc(BOB_UID).set({
+        uid: BOB_UID,
+        emojis: ["🔥"],
+        sessionId: sidBob,
+        updatedAt: tsNowMinus(200),
+      })
   );
 
   // Alice's other active device sid2 continues working normally
@@ -871,11 +1122,48 @@ test("Messaging 10X: replies, sender-only edits, DM typing indicators, and notif
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
   const charlieDb = testEnv.authenticatedContext("charlie_outsider").firestore();
 
+  const sidAlice = "sess_alice_10x";
+  const sidBob = "sess_bob_10x";
+  await seedActiveSession(aliceDb, ALICE_UID, sidAlice, now);
+  await seedActiveSession(bobDb, BOB_UID, sidBob, now);
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      name: "Alice",
+      picture: "",
+      status: "online",
+      role: "student",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("users").doc(BOB_UID).set({
+      uid: BOB_UID,
+      name: "Bob",
+      picture: "",
+      status: "online",
+      role: "student",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
   await assertSucceeds(
     aliceDb.collection("dm_threads").doc(dmId).set({
       participantUids: [ALICE_UID, BOB_UID],
       lastMessagePreview: "Original",
       lastSenderUid: ALICE_UID,
+      sessionId: sidAlice,
       createdAt: now,
       updatedAt: now,
     })
@@ -895,6 +1183,7 @@ test("Messaging 10X: replies, sender-only edits, DM typing indicators, and notif
       reactions: {},
       seenBy: [ALICE_UID],
       participantUids: [ALICE_UID, BOB_UID],
+      sessionId: sidAlice,
       createdAt: now,
       updatedAt: now,
     })
@@ -916,16 +1205,18 @@ test("Messaging 10X: replies, sender-only edits, DM typing indicators, and notif
       replyToId: "dm_m1",
       replyToSenderName: "Alice",
       replyToPreview: "See you at the library at 3?",
+      sessionId: sidBob,
       createdAt: tsNowMinus(2000),
       updatedAt: tsNowMinus(2000),
     })
   );
 
-  // Alice can edit her own message with editedAt; Bob CANNOT edit Alice's message
+  // Alice can edit her own message with editedAt + active sessionId; Bob CANNOT edit Alice's message
   await assertSucceeds(
     aliceDb.collection("dm_threads").doc(dmId).collection("messages").doc("dm_m1").update({
       content: "See you at the library at 4?",
       editedAt: tsNowMinus(1000),
+      sessionId: sidAlice,
       updatedAt: tsNowMinus(1000),
     })
   );
@@ -933,17 +1224,19 @@ test("Messaging 10X: replies, sender-only edits, DM typing indicators, and notif
     bobDb.collection("dm_threads").doc(dmId).collection("messages").doc("dm_m1").update({
       content: "Hijacked edit",
       editedAt: tsNowMinus(900),
+      sessionId: sidBob,
       updatedAt: tsNowMinus(900),
     })
   );
 
-  // DM typing indicator: Alice writes, Bob reads/queries, Charlie denied
+  // DM typing indicator: Alice writes with active sessionId, Bob reads/queries, Charlie denied
   await assertSucceeds(
     aliceDb.collection("dm_threads").doc(dmId).collection("typing").doc(ALICE_UID).set({
       uid: ALICE_UID,
       name: "Alice",
       active: true,
       participantUids: [ALICE_UID, BOB_UID],
+      sessionId: sidAlice,
       updatedAt: tsNowMinus(500),
     })
   );
@@ -961,6 +1254,7 @@ test("Messaging 10X: replies, sender-only edits, DM typing indicators, and notif
       name: "Charlie",
       active: true,
       participantUids: [ALICE_UID, BOB_UID],
+      sessionId: "fake_sess",
       updatedAt: tsNowMinus(500),
     })
   );
@@ -995,6 +1289,37 @@ test("Global Arcade leaderboards: plausible run bounds, monotonic high score, an
   const sid = "sess_arcade_1";
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      name: "Alice",
+      picture: "",
+      status: "online",
+      role: "student",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("users").doc(BOB_UID).set({
+      uid: BOB_UID,
+      name: "Bob",
+      picture: "",
+      status: "online",
+      role: "student",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
 
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("sessions").doc(sid).set({
@@ -1114,4 +1439,395 @@ test("Global Arcade leaderboards: plausible run bounds, monotonic high score, an
     bobDb.collection("arcade_scores").doc(`snake_${ALICE_UID}`).delete()
   );
 });
+
+test("Hardened enforcement: banned lockout, DM opt-out policy with staff override, sessionId enforcement, and scoped audit logs", async () => {
+  const now = tsNowMinus(5000);
+  const ownerDb = testEnv.authenticatedContext(OWNER_UID, {
+    email: OWNER_EMAIL,
+    email_verified: true,
+  }).firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@school.edu",
+    email_verified: true,
+  }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, {
+    email: "bob@school.edu",
+    email_verified: true,
+  }).firestore();
+  const modUid = "mod_staff_3";
+  const modDb = testEnv.authenticatedContext(modUid, {
+    email: "mod@school.edu",
+    email_verified: true,
+  }).firestore();
+
+  const sidOwner = "sess_owner_hard";
+  const sidAlice = "sess_alice_hard";
+  const sidBob = "sess_bob_hard";
+  await seedActiveSession(ownerDb, OWNER_UID, sidOwner, now);
+  await seedActiveSession(aliceDb, ALICE_UID, sidAlice, now);
+  await seedActiveSession(bobDb, BOB_UID, sidBob, now);
+
+  // Seed users & #general channel
+  await assertSucceeds(
+    ownerDb.collection("users").doc(OWNER_UID).set({
+      uid: OWNER_UID,
+      name: "Admin Owner",
+      picture: "",
+      status: "online",
+      role: "admin",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      name: "Alice",
+      picture: "",
+      status: "online",
+      role: "student",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("users").doc(BOB_UID).set({
+      uid: BOB_UID,
+      name: "Bob",
+      picture: "",
+      status: "online",
+      role: "student",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    modDb.collection("users").doc(modUid).set({
+      uid: modUid,
+      name: "Mod",
+      picture: "",
+      status: "online",
+      role: "student",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    ownerDb.collection("admins").doc(modUid).set({
+      uid: modUid,
+      role: "moderator",
+      assignedBy: OWNER_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    ownerDb.collection("channels").doc("general").set({
+      slug: "general",
+      name: "general",
+      topic: "Campus",
+      icon: "#",
+      locked: false,
+      campusScope: "campus_default",
+      createdBy: OWNER_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // 1. DM opt-out policy: Alice sets allowDmFromClassmates = false
+  await assertSucceeds(
+    aliceDb.collection("dm_policies").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      allowDmFromClassmates: false,
+      campusScope: "campus_default",
+      sessionId: sidAlice,
+      updatedAt: now,
+    })
+  );
+
+  // Classmate Bob CANNOT create DM thread to Alice when DMs are disabled
+  const dmBobAlice = `dm_${ALICE_UID}_${BOB_UID}`;
+  await assertFails(
+    bobDb.collection("dm_threads").doc(dmBobAlice).set({
+      participantUids: [ALICE_UID, BOB_UID],
+      lastMessagePreview: "Unwanted DM",
+      lastSenderUid: BOB_UID,
+      sessionId: sidBob,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Staff (Owner Admin) CAN still open DM thread to Alice (staff override)
+  const dmOwnerAlice = `dm_${ALICE_UID}_${OWNER_UID}`;
+  await assertSucceeds(
+    ownerDb.collection("dm_threads").doc(dmOwnerAlice).set({
+      participantUids: [ALICE_UID, OWNER_UID],
+      lastMessagePreview: "Staff check-in",
+      lastSenderUid: OWNER_UID,
+      sessionId: sidOwner,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // 2. Scoped audit logs: moderator reads via authorizedStaffUids query or isStaff(), Bob student denied
+  await assertSucceeds(
+    ownerDb.collection("audit_logs").doc("audit_scoped").set({
+      action: "Test",
+      targetName: "Target",
+      details: "Details",
+      actorUid: OWNER_UID,
+      actorName: "Admin Owner",
+      authorizedStaffUids: [OWNER_UID, modUid],
+      createdAt: now,
+    })
+  );
+  await assertSucceeds(
+    modDb.collection("audit_logs").where("authorizedStaffUids", "array-contains", modUid).get()
+  );
+  await assertFails(
+    bobDb.collection("audit_logs").where("authorizedStaffUids", "array-contains", BOB_UID).get()
+  );
+
+  // 3. Missing sessionId rejected on typing & dm_policies
+  await assertFails(
+    bobDb.collection("channels").doc("general").collection("typing").doc(BOB_UID).set({
+      uid: BOB_UID,
+      name: "Bob",
+      active: true,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    bobDb.collection("dm_policies").doc(BOB_UID).set({
+      uid: BOB_UID,
+      allowDmFromClassmates: true,
+      campusScope: "campus_default",
+      updatedAt: now,
+    })
+  );
+
+  // 4. Banned user lockout: Owner bans Bob -> Bob blocked from reads & writes
+  await assertSucceeds(
+    ownerDb.collection("users").doc(BOB_UID).update({
+      banned: true,
+      updatedAt: tsNowMinus(1000),
+    })
+  );
+  // Bob can still read his own user profile (to detect ban screen), NOT campus directory/channels/messages
+  await assertSucceeds(bobDb.collection("users").doc(BOB_UID).get());
+  await assertFails(bobDb.collection("users").where("campusScope", "==", "campus_default").get());
+  await assertFails(bobDb.collection("channels").where("campusScope", "==", "campus_default").get());
+  await assertFails(
+    bobDb.collection("channels").doc("general").collection("messages").doc("msg_banned").set({
+      roomId: "general",
+      roomType: "channel",
+      senderUid: BOB_UID,
+      senderName: "Bob",
+      senderPicture: "",
+      senderRole: "student",
+      content: "I am banned",
+      pinned: false,
+      reactions: {},
+      seenBy: [BOB_UID],
+      sessionId: sidBob,
+      createdAt: tsNowMinus(500),
+      updatedAt: tsNowMinus(500),
+    })
+  );
+  await assertFails(
+    bobDb.collection("arcade_scores").doc(`snake_${BOB_UID}`).set({
+      uid: BOB_UID,
+      playerName: "Bob",
+      playerPicture: "",
+      gameKey: "snake",
+      score: 50,
+      durationMs: 25000,
+      campusScope: "campus_default",
+      sessionId: sidBob,
+      achievedAt: tsNowMinus(500),
+      updatedAt: tsNowMinus(500),
+    })
+  );
+});
+
+test("Fail-closed userNotBanned, owner admin protection, and slimmed message senderPicture", async () => {
+  const now = tsNowMinus(5000);
+  const ownerDb = testEnv.authenticatedContext(OWNER_UID, {
+    email: OWNER_EMAIL,
+    email_verified: true,
+  }).firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@school.edu",
+    email_verified: true,
+  }).firestore();
+  const unprovisionedUid = "unprovisioned_user_99";
+  const unprovisionedDb = testEnv.authenticatedContext(unprovisionedUid, {
+    email: "ghost@school.edu",
+    email_verified: true,
+  }).firestore();
+
+  await assertSucceeds(
+    ownerDb.collection("users").doc(OWNER_UID).set({
+      uid: OWNER_UID,
+      name: "Owner",
+      picture: "",
+      status: "online",
+      role: "admin",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    ownerDb.collection("admins").doc(OWNER_UID).set({
+      uid: OWNER_UID,
+      role: "admin",
+      assignedBy: OWNER_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      name: "Alice",
+      picture: "data:image/jpeg;base64,AAAA",
+      status: "online",
+      role: "student",
+      muted: false,
+      banned: false,
+      campusScope: "campus_default",
+      lastSeen: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  const sidAlice = "sess_alice_new";
+  await seedActiveSession(aliceDb, ALICE_UID, sidAlice, now);
+  await assertSucceeds(
+    aliceDb.collection("channels").doc("general").set({
+      slug: "general",
+      name: "general",
+      topic: "Campus",
+      icon: "#",
+      locked: false,
+      campusScope: "campus_default",
+      createdBy: ALICE_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // 1. Unprovisioned user (no /users/{uid} doc) fails CLOSED on campus reads & writes
+  await assertSucceeds(unprovisionedDb.collection("users").doc(unprovisionedUid).get());
+  await assertFails(unprovisionedDb.collection("users").where("campusScope", "==", "campus_default").get());
+  await assertFails(unprovisionedDb.collection("channels").where("campusScope", "==", "campus_default").get());
+  await assertFails(unprovisionedDb.collection("broadcasts").doc("active").get());
+  await assertFails(
+    unprovisionedDb.collection("channels").doc("general").collection("messages").where("roomType", "==", "channel").get()
+  );
+
+  // 2. Owner promotes Alice to admin; Alice CANNOT ban, demote, or delete Owner or /admins/{OWNER_UID}
+  await assertSucceeds(
+    ownerDb.collection("users").doc(ALICE_UID).update({
+      role: "admin",
+      updatedAt: tsNowMinus(1000),
+    })
+  );
+  await assertSucceeds(
+    ownerDb.collection("admins").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      role: "admin",
+      assignedBy: OWNER_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(OWNER_UID).update({
+      banned: true,
+      role: "student",
+      updatedAt: tsNowMinus(500),
+    })
+  );
+  await assertFails(aliceDb.collection("users").doc(OWNER_UID).delete());
+  await assertFails(aliceDb.collection("admins").doc(OWNER_UID).delete());
+  await assertFails(
+    aliceDb.collection("admins").doc(OWNER_UID).update({
+      uid: OWNER_UID,
+      role: "moderator",
+      assignedBy: ALICE_UID,
+      createdAt: now,
+      updatedAt: tsNowMinus(500),
+    })
+  );
+
+  // Owner CAN still demote secondary admin Alice
+  await assertSucceeds(
+    ownerDb.collection("users").doc(ALICE_UID).update({
+      role: "student",
+      updatedAt: tsNowMinus(400),
+    })
+  );
+
+  // 3. Message with empty senderPicture succeeds even when user profile has Base64 avatar; oversized >512 fails
+  await assertSucceeds(
+    aliceDb.collection("channels").doc("general").collection("messages").doc("msg_slim").set({
+      roomId: "general",
+      roomType: "channel",
+      senderUid: ALICE_UID,
+      senderName: "Alice",
+      senderPicture: "",
+      senderRole: "student",
+      content: "Slim avatar message",
+      pinned: false,
+      reactions: {},
+      seenBy: [ALICE_UID],
+      sessionId: sidAlice,
+      createdAt: tsNowMinus(200),
+      updatedAt: tsNowMinus(200),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("channels").doc("general").collection("messages").doc("msg_bloat").set({
+      roomId: "general",
+      roomType: "channel",
+      senderUid: ALICE_UID,
+      senderName: "Alice",
+      senderPicture: "data:image/jpeg;base64," + "A".repeat(600),
+      senderRole: "student",
+      content: "Bloated avatar message",
+      pinned: false,
+      reactions: {},
+      seenBy: [ALICE_UID],
+      sessionId: sidAlice,
+      createdAt: tsNowMinus(200),
+      updatedAt: tsNowMinus(200),
+    })
+  );
+});
+
+
 

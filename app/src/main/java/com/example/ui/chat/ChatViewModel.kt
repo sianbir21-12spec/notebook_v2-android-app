@@ -65,6 +65,10 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -72,6 +76,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.random.Random
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -131,8 +136,12 @@ class ChatViewModel(
     private val _sessionRevoked = MutableStateFlow(false)
     val sessionRevoked: StateFlow<Boolean> = _sessionRevoked.asStateFlow()
 
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
     private val _activeDmMessagesCache = MutableStateFlow<List<ChatMessage>>(emptyList())
 
+    private val launchTimeMs = System.currentTimeMillis()
     private val knownMessageIds = mutableSetOf<String>()
     private var initialMessagesPrimed = false
     private val knownDmSignatures = mutableMapOf<String, Long>()
@@ -141,6 +150,11 @@ class ChatViewModel(
     private var initialBroadcastPrimed = false
     private var typingStopJob: Job? = null
     private var lastPublishedDeviceState: PresenceState? = null
+    private var lastLeasePublishedAtMs: Long = 0L
+    private var rtdbTrackingActive: Boolean = false
+    private var syncJob: Job? = null
+    private var hasCompletedSync: Boolean = false
+    private var signOutPrepared: Boolean = false
 
     val themeMode: StateFlow<CampusThemeMode> = prefsRepo.themeModeFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), CampusThemeMode.MIDNIGHT)
@@ -171,6 +185,9 @@ class ChatViewModel(
         .catch { emit(null) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
 
+    private val rawPrivacyPreferencesFlow: Flow<UserPrivacyPreferences?> =
+        presenceRepo.observePrivacyPreferencesOrNull(currentUserId)
+
     val privacyPreferences: StateFlow<UserPrivacyPreferences> = presenceRepo.observePrivacyPreferences(currentUserId)
         .stateIn(
             viewModelScope,
@@ -178,10 +195,26 @@ class ChatViewModel(
             UserPrivacyPreferences(uid = currentUserId)
         )
 
-    val presenceMap: StateFlow<Map<String, PresenceRecord>> = presenceRepo.observeCampusPresence()
+    private val campusAccessReady: Flow<Boolean> = currentUserProfile
+        .map { it != null && !it.banned }
+        .distinctUntilChanged()
+
+    val dmPoliciesMap: StateFlow<Map<String, Boolean>> = campusAccessReady
+        .flatMapLatest { ready ->
+            if (!ready) flowOf(emptyMap()) else chatRepo.observeCampusDmPolicies()
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyMap())
 
-    val lastSeenMap: StateFlow<Map<String, LastSeenRecord>> = presenceRepo.observeCampusLastSeen()
+    val presenceMap: StateFlow<Map<String, PresenceRecord>> = campusAccessReady
+        .flatMapLatest { ready ->
+            if (!ready) flowOf(emptyMap()) else presenceRepo.observeCampusPresence()
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyMap())
+
+    val lastSeenMap: StateFlow<Map<String, LastSeenRecord>> = campusAccessReady
+        .flatMapLatest { ready ->
+            if (!ready) flowOf(emptyMap()) else presenceRepo.observeCampusLastSeen()
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyMap())
 
     val userSessions: StateFlow<List<DeviceSession>> = sessionRepo.observeUserSessions(currentUserId)
@@ -195,18 +228,28 @@ class ChatViewModel(
         .map { items -> items.count { !it.read } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), 0)
 
-    val channelsState: StateFlow<UiState<List<Channel>>> = chatRepo.observeChannels()
-        .asUiState("Failed to load channels")
+    val channelsState: StateFlow<UiState<List<Channel>>> = campusAccessReady
+        .flatMapLatest { ready ->
+            if (!ready) flowOf(UiState.Loading)
+            else chatRepo.observeChannels().asUiState("Failed to load channels")
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
 
-    val classmatesState: StateFlow<UiState<List<UserProfile>>> = chatRepo.observeClassmates()
-        .asUiState("Failed to load classmates")
+    val classmatesState: StateFlow<UiState<List<UserProfile>>> = campusAccessReady
+        .flatMapLatest { ready ->
+            if (!ready) flowOf(UiState.Loading)
+            else chatRepo.observeClassmates().asUiState("Failed to load classmates")
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
 
-    val dmThreads: StateFlow<List<DmThread>> = chatRepo.observeDmThreads(currentUserId)
-        .catch { error ->
-            unwrapFirestoreError(error, "dmThreads")
-            emit(emptyList())
+    val dmThreads: StateFlow<List<DmThread>> = campusAccessReady
+        .flatMapLatest { ready ->
+            if (!ready) flowOf(emptyList())
+            else chatRepo.observeDmThreads(currentUserId)
+                .catch { error ->
+                    unwrapFirestoreError(error, "dmThreads")
+                    emit(emptyList())
+                }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
 
@@ -217,10 +260,14 @@ class ChatViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyMap())
 
-    val activeBroadcast: StateFlow<BroadcastAnnouncement?> = chatRepo.observeActiveBroadcast()
-        .catch { error ->
-            unwrapFirestoreError(error, "broadcast")
-            emit(null)
+    val activeBroadcast: StateFlow<BroadcastAnnouncement?> = campusAccessReady
+        .flatMapLatest { ready ->
+            if (!ready) flowOf(null)
+            else chatRepo.observeActiveBroadcast()
+                .catch { error ->
+                    unwrapFirestoreError(error, "broadcast")
+                    emit(null)
+                }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
 
@@ -277,17 +324,48 @@ class ChatViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
 
-    val typingUsers: StateFlow<List<TypingStatus>> = _activeRoom
-        .flatMapLatest { room ->
-            when (room) {
-                is ActiveRoom.ChannelRoom -> chatRepo.observeChannelTyping(room.channelId)
-                    .catch { error ->
-                        unwrapFirestoreError(error, "typing/${room.channelId}")
-                        emit(emptyList())
-                    }
+    val activeRoomReactions: StateFlow<Map<String, Map<String, List<String>>>> = combine(
+        _activeRoom,
+        activeMessagesState
+    ) { room, state ->
+        val msgIds = (state as? UiState.Success)?.data
+            ?.takeLast(40)
+            ?.mapNotNull { it.id.takeIf(String::isNotBlank) }
+            .orEmpty()
+        room to msgIds
+    }
+        .distinctUntilChanged()
+        .flatMapLatest { (room, msgIds) ->
+            if (msgIds.isEmpty()) {
+                flowOf(emptyMap())
+            } else {
+                val perMsgFlows = msgIds.map { msgId ->
+                    chatRepo.observeMessageReactions(room.roomType, room.roomId, msgId)
+                        .map { reactions -> msgId to reactions }
+                        .catch { emit(msgId to emptyMap()) }
+                }
+                combine(perMsgFlows) { pairs -> pairs.toMap() }
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyMap())
 
-                is ActiveRoom.DirectMessageRoom -> chatRepo.observeDmTyping(room.dmId)
-                    .catch { emit(emptyList()) }
+    val typingUsers: StateFlow<List<TypingStatus>> = combine(_activeRoom, campusAccessReady) { room, ready ->
+        room to ready
+    }
+        .flatMapLatest { (room, ready) ->
+            if (!ready) {
+                flowOf(emptyList())
+            } else {
+                when (room) {
+                    is ActiveRoom.ChannelRoom -> chatRepo.observeChannelTyping(room.channelId)
+                        .catch { error ->
+                            unwrapFirestoreError(error, "typing/${room.channelId}")
+                            emit(emptyList())
+                        }
+
+                    is ActiveRoom.DirectMessageRoom -> chatRepo.observeDmTyping(room.dmId)
+                        .catch { emit(emptyList()) }
+                }
             }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
@@ -330,14 +408,21 @@ class ChatViewModel(
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyMap())
 
-    val arcadeLeaderboards: StateFlow<Map<String, List<ArcadeScoreEntry>>> = combine(
-        chatRepo.observeArcadeLeaderboard("snake").catch { emit(emptyList()) },
-        chatRepo.observeArcadeLeaderboard("space").catch { emit(emptyList()) },
-        chatRepo.observeArcadeLeaderboard("flappy").catch { emit(emptyList()) },
-        chatRepo.observeArcadeLeaderboard("brick").catch { emit(emptyList()) }
-    ) { snake, space, flappy, brick ->
-        mapOf("snake" to snake, "space" to space, "flappy" to flappy, "brick" to brick)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyMap())
+    val arcadeLeaderboards: StateFlow<Map<String, List<ArcadeScoreEntry>>> = campusAccessReady
+        .flatMapLatest { ready ->
+            if (!ready) {
+                flowOf(emptyMap())
+            } else {
+                combine(
+                    chatRepo.observeArcadeLeaderboard("snake").catch { emit(emptyList()) },
+                    chatRepo.observeArcadeLeaderboard("space").catch { emit(emptyList()) },
+                    chatRepo.observeArcadeLeaderboard("flappy").catch { emit(emptyList()) },
+                    chatRepo.observeArcadeLeaderboard("brick").catch { emit(emptyList()) }
+                ) { snake, space, flappy, brick ->
+                    mapOf("snake" to snake, "space" to space, "flappy" to flappy, "brick" to brick)
+                }
+            }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyMap())
 
     val auditLogsState: StateFlow<UiState<List<AuditLog>>> = currentUserProfile
         .flatMapLatest { profile ->
@@ -361,17 +446,29 @@ class ChatViewModel(
         startPresenceLoop()
     }
 
-    fun syncSignedInUser() {
+    fun syncSignedInUser(forceRetry: Boolean = false) {
+        if (!forceRetry && (syncJob?.isActive == true || hasCompletedSync)) return
         val user = Firebase.auth.currentUser ?: return
-        viewModelScope.launch {
+        syncJob?.cancel()
+        syncJob = viewModelScope.launch {
             _isSyncingUser.value = true
             _syncError.value = null
             var sid = prefsRepo.getOrCreateDeviceSessionId()
             var regRes = sessionRepo.registerOrHeartbeatSession(user.uid, sid, prefsRepo.getFcmToken())
+            if (regRes.isFailure) {
+                _syncError.value = regRes.exceptionOrNull()?.localizedMessage ?: "Failed to register device session"
+                _isSyncingUser.value = false
+                return@launch
+            }
             if (regRes.getOrNull() == true) {
                 // Previously revoked local session ID on re-sign-in: rotate to fresh session
                 sid = prefsRepo.rotateDeviceSessionId()
                 regRes = sessionRepo.registerOrHeartbeatSession(user.uid, sid, prefsRepo.getFcmToken())
+                if (regRes.isFailure) {
+                    _syncError.value = regRes.exceptionOrNull()?.localizedMessage ?: "Failed to rotate device session"
+                    _isSyncingUser.value = false
+                    return@launch
+                }
             }
             _currentSessionId.value = sid
             observeSessionRevocation(user.uid, sid)
@@ -380,9 +477,19 @@ class ChatViewModel(
             if (res.isFailure) {
                 _syncError.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to sync profile"
             } else {
+                hasCompletedSync = true
                 chatRepo.markRoomRead(user.uid, _activeRoom.value.roomId)
-                presenceRepo.startRtdbConnectionTracking(user.uid, sid, presenceTracker.computeDeviceState())
-                publishPresenceSnapshot()
+                val loadedPrivacy = withTimeoutOrNull(3000L) {
+                    rawPrivacyPreferencesFlow.filterNotNull().first()
+                } ?: UserPrivacyPreferences(uid = user.uid)
+                if (loadedPrivacy.showOnlineStatus) {
+                    presenceRepo.startRtdbConnectionTracking(user.uid, sid, presenceTracker.computeDeviceState())
+                    rtdbTrackingActive = true
+                } else {
+                    presenceRepo.stopRtdbConnectionTracking(user.uid, sid)
+                    rtdbTrackingActive = false
+                }
+                publishPresenceSnapshot(loadedPrivacy)
             }
             _isSyncingUser.value = false
         }
@@ -405,24 +512,33 @@ class ChatViewModel(
         viewModelScope.launch {
             combine(
                 presenceTracker.isForeground,
-                currentUserProfile.map { it?.parsedAvailability ?: UserAvailability.AVAILABLE },
-                privacyPreferences
-            ) { fg, avail, priv -> Triple(fg, avail, priv) }
-                .collect {
-                    publishPresenceSnapshot()
+                currentUserProfile.filterNotNull().filter { !it.banned }.map { it.parsedAvailability }.distinctUntilChanged(),
+                rawPrivacyPreferencesFlow.filterNotNull(),
+                _currentSessionId.filter { it.isNotBlank() }
+            ) { fg, avail, priv, sid -> Triple(fg to sid, avail, priv) }
+                .collect { (fgAndSid, _, priv) ->
+                    val sid = fgAndSid.second
+                    if (priv.showOnlineStatus && !rtdbTrackingActive && !_sessionRevoked.value) {
+                        presenceRepo.startRtdbConnectionTracking(currentUserId, sid, presenceTracker.computeDeviceState())
+                        rtdbTrackingActive = true
+                    } else if (!priv.showOnlineStatus && rtdbTrackingActive) {
+                        presenceRepo.stopRtdbConnectionTracking(currentUserId, sid)
+                        rtdbTrackingActive = false
+                    }
+                    publishPresenceSnapshot(priv)
                 }
         }
 
-        // Periodic check for idle inactivity (90s) and connection lease renewal (45s)
+        // Periodic check for idle inactivity (90s) and connection lease renewal (45s) across ONLINE, INACTIVE, and AWAY
         viewModelScope.launch {
             while (isActive) {
                 delay(15_000L)
                 val sid = _currentSessionId.value
-                if (sid.isNotBlank() && !_sessionRevoked.value) {
+                val profile = currentUserProfile.value
+                if (sid.isNotBlank() && !_sessionRevoked.value && profile != null && !profile.banned) {
                     val computed = presenceTracker.computeDeviceState()
-                    if (computed != lastPublishedDeviceState ||
-                        (System.currentTimeMillis() - presenceTracker.lastInteractionMs.value) < INACTIVE_IDLE_THRESHOLD_MS + 16_000L
-                    ) {
+                    val now = System.currentTimeMillis()
+                    if (computed != lastPublishedDeviceState || (now - lastLeasePublishedAtMs) >= 45_000L) {
                         publishPresenceSnapshot()
                     }
                 }
@@ -437,13 +553,15 @@ class ChatViewModel(
         }
     }
 
-    private suspend fun publishPresenceSnapshot() {
+    private suspend fun publishPresenceSnapshot(privacyOverride: UserPrivacyPreferences? = null) {
         val sid = _currentSessionId.value
-        if (sid.isBlank() || _sessionRevoked.value) return
+        val profile = currentUserProfile.value
+        if (sid.isBlank() || _sessionRevoked.value || profile == null || profile.banned) return
         val deviceState = presenceTracker.computeDeviceState()
         lastPublishedDeviceState = deviceState
-        val availability = currentUserProfile.value?.parsedAvailability ?: UserAvailability.AVAILABLE
-        val privacy = privacyPreferences.value
+        lastLeasePublishedAtMs = System.currentTimeMillis()
+        val availability = profile.parsedAvailability
+        val privacy = privacyOverride ?: privacyPreferences.value
         presenceRepo.publishDevicePresence(
             uid = currentUserId,
             sessionId = sid,
@@ -465,9 +583,19 @@ class ChatViewModel(
 
     private fun observeInactiveChannelNotifications() {
         viewModelScope.launch {
-            combine(channelMessagesMap, _activeRoom, notificationPrefs) { msgMap, active, prefs ->
-                Triple(msgMap, active, prefs)
-            }.collect { (msgMap, active, prefs) ->
+            combine(
+                channelsState,
+                channelMessagesMap,
+                _activeRoom,
+                notificationPrefs
+            ) { chState, msgMap, active, prefs ->
+                Pair(chState, Triple(msgMap, active, prefs))
+            }.collect { (chState, rest) ->
+                val (msgMap, active, prefs) = rest
+                val loadedChannels = (chState as? UiState.Success)?.data ?: return@collect
+                if (loadedChannels.isNotEmpty() && !msgMap.keys.containsAll(loadedChannels.map { it.slug })) {
+                    return@collect
+                }
                 val allMsgs = msgMap.values.flatten()
                 if (!initialMessagesPrimed) {
                     knownMessageIds.addAll(allMsgs.map { it.id })
@@ -477,7 +605,10 @@ class ChatViewModel(
                 val newOnes = allMsgs.filter { it.id.isNotBlank() && it.id !in knownMessageIds }
                 knownMessageIds.addAll(newOnes.map { it.id })
                 for (msg in newOnes) {
-                    if (msg.senderUid != currentUserId &&
+                    val msgCreatedMs = msg.createdAt?.toDate()?.time
+                    val isRecent = msgCreatedMs == null || msgCreatedMs >= (launchTimeMs - 30_000L)
+                    if (isRecent &&
+                        msg.senderUid != currentUserId &&
                         (active !is ActiveRoom.ChannelRoom || active.channelId != msg.roomId)
                     ) {
                         val title = "#${msg.roomId} • ${msg.senderName}"
@@ -510,7 +641,12 @@ class ChatViewModel(
 
     private fun observeDirectMessageNotifications() {
         viewModelScope.launch {
-            combine(dmThreads, classmatesState, _activeRoom, notificationPrefs) { threads, matesState, active, prefs ->
+            combine(
+                dmThreads,
+                classmatesState,
+                _activeRoom,
+                notificationPrefs
+            ) { threads, matesState, active, prefs ->
                 val mates = (matesState as? UiState.Success)?.data.orEmpty().associateBy { it.uid }
                 Triple(threads, mates, active to prefs)
             }.collect { (threads, mates, activeAndPrefs) ->
@@ -528,16 +664,23 @@ class ChatViewModel(
                     if (updatedMs > prevMs) {
                         knownDmSignatures[thread.id] = updatedMs
                         val isOpen = active is ActiveRoom.DirectMessageRoom && active.dmId == thread.id
-                        if (thread.lastSenderUid.isNotBlank() &&
+                        val isRecent = updatedMs == 0L || updatedMs >= (launchTimeMs - 30_000L)
+                        if (isRecent &&
+                            thread.lastSenderUid.isNotBlank() &&
                             thread.lastSenderUid != currentUserId &&
                             !isOpen
                         ) {
                             val senderName = mates[thread.lastSenderUid]?.name ?: "Classmate"
                             val title = "DM • $senderName"
                             val body = thread.lastMessagePreview.ifBlank { "New direct message" }
+                            val docId = NotificationHelper.buildDmNotificationDocId(
+                                threadId = thread.id,
+                                lastMessageId = thread.lastMessageId,
+                                updatedMs = updatedMs
+                            )
                             chatRepo.recordNotificationIfNew(
                                 uid = currentUserId,
-                                notificationId = "dm_${thread.id}_$updatedMs",
+                                notificationId = docId,
                                 category = NotificationCategory.DM,
                                 title = title,
                                 body = body,
@@ -564,7 +707,10 @@ class ChatViewModel(
 
     private fun observeBroadcastNotifications() {
         viewModelScope.launch {
-            combine(activeBroadcast, notificationPrefs) { b, prefs -> b to prefs }
+            combine(
+                activeBroadcast,
+                notificationPrefs
+            ) { b, prefs -> b to prefs }
                 .collect { (b, prefs) ->
                     val sig = b?.let { "${it.title}|${it.message}|${it.updatedAt?.seconds ?: 0L}" }.orEmpty()
                     if (!initialBroadcastPrimed) {
@@ -604,13 +750,15 @@ class ChatViewModel(
 
     private fun observeActiveRoomSeenSync() {
         viewModelScope.launch {
-            combine(activeMessagesState, _activeRoom) { state, room -> state to room }
-                .collect { (state, room) ->
-                    val msgs = (state as? UiState.Success)?.data ?: return@collect
-                    if (msgs.any { it.senderUid != currentUserId && currentUserId !in it.seenBy }) {
-                        chatRepo.markMessagesSeen(room.roomType, room.roomId, msgs)
-                    }
+            combine(activeMessagesState, _activeRoom, _currentSessionId) { state, room, sid ->
+                Triple(state, room, sid)
+            }.collect { (state, room, sid) ->
+                if (sid.isBlank()) return@collect
+                val msgs = (state as? UiState.Success)?.data ?: return@collect
+                if (msgs.any { it.senderUid != currentUserId && currentUserId !in it.seenBy }) {
+                    chatRepo.markMessagesSeen(room.roomType, room.roomId, msgs, sid)
                 }
+            }
         }
     }
 
@@ -624,6 +772,11 @@ class ChatViewModel(
         }
     }
 
+    fun canSendDmTo(peerUid: String): Boolean {
+        if (currentUserProfile.value?.parsedRole?.isStaff == true) return true
+        return dmPoliciesMap.value[peerUid] ?: true
+    }
+
     fun openDirectMessage(peerUid: String) {
         if (peerUid == currentUserId) return
         clearTypingImmediate()
@@ -631,6 +784,9 @@ class ChatViewModel(
         _editingMessage.value = null
         val dmId = buildDmRoomId(currentUserId, peerUid)
         _activeRoom.value = ActiveRoom.DirectMessageRoom(dmId, peerUid)
+        if (!canSendDmTo(peerUid)) {
+            _events.tryEmit(ChatUiEvent.ShowMessage("This classmate is not accepting new direct messages."))
+        }
         viewModelScope.launch {
             chatRepo.markRoomRead(currentUserId, dmId)
         }
@@ -644,8 +800,24 @@ class ChatViewModel(
                 selectChannel(slug)
             }
             "dm" -> {
-                val targetUid = roomId?.takeIf { it.isNotBlank() && it != currentUserId }
-                if (targetUid != null) openDirectMessage(targetUid)
+                val cleaned = roomId?.trim().orEmpty()
+                val targetUid = when {
+                    cleaned.isBlank() || cleaned == currentUserId -> null
+                    cleaned.startsWith("dm_") -> {
+                        val rest = cleaned.removePrefix("dm_")
+                        val parts = rest.split("_")
+                        when {
+                            parts.size == 2 -> parts.firstOrNull { it != currentUserId }
+                            cleaned.startsWith("dm_${currentUserId}_") -> cleaned.removePrefix("dm_${currentUserId}_")
+                            cleaned.endsWith("_$currentUserId") -> cleaned.removeSuffix("_$currentUserId")
+                            else -> null
+                        }
+                    }
+                    else -> cleaned
+                }
+                if (!targetUid.isNullOrBlank() && targetUid != currentUserId) {
+                    openDirectMessage(targetUid)
+                }
             }
             "arcade" -> _events.tryEmit(ChatUiEvent.OpenArcade)
             "security" -> _events.tryEmit(ChatUiEvent.OpenProfile)
@@ -682,17 +854,18 @@ class ChatViewModel(
         _composerText.value = newText
         val room = _activeRoom.value
         val me = currentUserProfile.value ?: return
+        val sid = _currentSessionId.value.ifBlank { null }
         typingStopJob?.cancel()
         val isTyping = newText.isNotBlank() && !newText.startsWith("/") && _editingMessage.value == null
         when (room) {
             is ActiveRoom.ChannelRoom -> {
                 viewModelScope.launch {
-                    chatRepo.setTypingStatus(room.channelId, currentUserId, me.name, isTyping)
+                    chatRepo.setTypingStatus(room.channelId, currentUserId, me.name, isTyping, sid)
                 }
                 if (isTyping) {
                     typingStopJob = viewModelScope.launch {
                         delay(2800L)
-                        chatRepo.setTypingStatus(room.channelId, currentUserId, me.name, false)
+                        chatRepo.setTypingStatus(room.channelId, currentUserId, me.name, false, sid)
                     }
                 }
             }
@@ -700,12 +873,12 @@ class ChatViewModel(
             is ActiveRoom.DirectMessageRoom -> {
                 val participants = listOf(currentUserId, room.peerUid).sorted()
                 viewModelScope.launch {
-                    chatRepo.setDmTypingStatus(room.dmId, participants, currentUserId, me.name, isTyping)
+                    chatRepo.setDmTypingStatus(room.dmId, participants, currentUserId, me.name, isTyping, sid)
                 }
                 if (isTyping) {
                     typingStopJob = viewModelScope.launch {
                         delay(2800L)
-                        chatRepo.setDmTypingStatus(room.dmId, participants, currentUserId, me.name, false)
+                        chatRepo.setDmTypingStatus(room.dmId, participants, currentUserId, me.name, false, sid)
                     }
                 }
             }
@@ -716,14 +889,15 @@ class ChatViewModel(
         typingStopJob?.cancel()
         val room = _activeRoom.value
         val me = currentUserProfile.value ?: return
+        val sid = _currentSessionId.value.ifBlank { null }
         when (room) {
             is ActiveRoom.ChannelRoom -> viewModelScope.launch {
-                chatRepo.setTypingStatus(room.channelId, currentUserId, me.name, false)
+                chatRepo.setTypingStatus(room.channelId, currentUserId, me.name, false, sid)
             }
             is ActiveRoom.DirectMessageRoom -> {
                 val participants = listOf(currentUserId, room.peerUid).sorted()
                 viewModelScope.launch {
-                    chatRepo.setDmTypingStatus(room.dmId, participants, currentUserId, me.name, false)
+                    chatRepo.setDmTypingStatus(room.dmId, participants, currentUserId, me.name, false, sid)
                 }
             }
         }
@@ -855,6 +1029,10 @@ class ChatViewModel(
     private fun sendRawText(text: String, photo: String? = null) {
         val me = currentUserProfile.value ?: return
         val room = _activeRoom.value
+        if (room is ActiveRoom.DirectMessageRoom && !canSendDmTo(room.peerUid)) {
+            _events.tryEmit(ChatUiEvent.ShowMessage("This classmate is not accepting direct messages."))
+            return
+        }
         val reply = _replyTarget.value
         val sid = _currentSessionId.value.ifBlank { null }
         _composerText.value = ""
@@ -880,16 +1058,59 @@ class ChatViewModel(
         }
     }
 
+    fun updateSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
+
+    val searchResults: StateFlow<List<GlobalSearchResult>> = combine(
+        _searchQuery,
+        channelsState,
+        classmatesState,
+        channelMessagesMap,
+        combine(dmThreads, _activeRoom, _activeDmMessagesCache) { threads, room, dmCache ->
+            Triple(threads, room, dmCache)
+        }
+    ) { rawQuery, chState, mateState, chMsgs, dmTuple ->
+        computeSearchResults(
+            rawQuery = rawQuery,
+            channels = (chState as? UiState.Success)?.data.orEmpty(),
+            classmates = (mateState as? UiState.Success)?.data.orEmpty(),
+            channelMessages = chMsgs,
+            threads = dmTuple.first,
+            activeRoom = dmTuple.second,
+            activeDmMessages = dmTuple.third
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
+
     /**
      * Bounded search across loaded channel message windows (<=150 msgs/channel),
-     * active loaded DM window, channels list, and classmates directory.
+     * active loaded DM window, DM thread previews, channels list, and classmates directory.
      */
     fun searchLoadedScope(rawQuery: String): List<GlobalSearchResult> {
+        return computeSearchResults(
+            rawQuery = rawQuery,
+            channels = (channelsState.value as? UiState.Success)?.data.orEmpty(),
+            classmates = (classmatesState.value as? UiState.Success)?.data.orEmpty(),
+            channelMessages = channelMessagesMap.value,
+            threads = dmThreads.value,
+            activeRoom = _activeRoom.value,
+            activeDmMessages = _activeDmMessagesCache.value
+        )
+    }
+
+    private fun computeSearchResults(
+        rawQuery: String,
+        channels: List<Channel>,
+        classmates: List<UserProfile>,
+        channelMessages: Map<String, List<ChatMessage>>,
+        threads: List<DmThread>,
+        activeRoom: ActiveRoom,
+        activeDmMessages: List<ChatMessage>
+    ): List<GlobalSearchResult> {
         val q = rawQuery.trim()
         if (q.length < 2) return emptyList()
         val results = mutableListOf<GlobalSearchResult>()
 
-        val channels = (channelsState.value as? UiState.Success)?.data.orEmpty()
         channels.filter {
             it.name.contains(q, ignoreCase = true) || it.topic.contains(q, ignoreCase = true)
         }.forEach { ch ->
@@ -904,8 +1125,8 @@ class ChatViewModel(
             )
         }
 
-        val mates = (classmatesState.value as? UiState.Success)?.data.orEmpty()
-        mates.filter {
+        val matesByUid = classmates.associateBy { it.uid }
+        classmates.filter {
             it.uid != currentUserId && (
                 it.name.contains(q, ignoreCase = true) ||
                     it.major.contains(q, ignoreCase = true) ||
@@ -928,7 +1149,7 @@ class ChatViewModel(
             )
         }
 
-        channelMessagesMap.value.forEach { (channelId, msgs) ->
+        channelMessages.forEach { (channelId, msgs) ->
             msgs.filter {
                 it.content.contains(q, ignoreCase = true) || it.senderName.contains(q, ignoreCase = true)
             }.takeLast(15).reversed().forEach { msg ->
@@ -945,9 +1166,9 @@ class ChatViewModel(
             }
         }
 
-        val currentDm = _activeRoom.value as? ActiveRoom.DirectMessageRoom
+        val currentDm = activeRoom as? ActiveRoom.DirectMessageRoom
         if (currentDm != null) {
-            _activeDmMessagesCache.value.filter {
+            activeDmMessages.filter {
                 it.content.contains(q, ignoreCase = true) || it.senderName.contains(q, ignoreCase = true)
             }.takeLast(15).reversed().forEach { msg ->
                 results.add(
@@ -964,13 +1185,38 @@ class ChatViewModel(
             }
         }
 
+        // Also match recent DM thread previews so inactive DMs appear in search results
+        threads.filter { t ->
+            t.id != currentDm?.dmId && t.lastMessagePreview.contains(q, ignoreCase = true)
+        }.take(10).forEach { t ->
+            val peerUid = t.participantUids.firstOrNull { it != currentUserId } ?: return@forEach
+            val peerName = matesByUid[peerUid]?.name ?: "Classmate"
+            results.add(
+                GlobalSearchResult(
+                    id = "dthread_${t.id}",
+                    title = "DM Thread • $peerName",
+                    subtitle = t.lastMessagePreview.take(110),
+                    roomId = t.id,
+                    roomType = "dm",
+                    peerUid = peerUid
+                )
+            )
+        }
+
         return results.take(40)
     }
 
     fun toggleReaction(message: ChatMessage, emoji: String) {
         val room = _activeRoom.value
+        val sid = _currentSessionId.value.ifBlank { null }
+        if (sid == null) {
+            _events.tryEmit(ChatUiEvent.ShowMessage("Connecting secure session… please try again."))
+            return
+        }
+        val subReactions = activeRoomReactions.value[message.id].orEmpty()
+        val currentReactions = if (subReactions.isNotEmpty()) subReactions else message.reactions
         viewModelScope.launch {
-            val res = chatRepo.toggleReaction(room.roomType, room.roomId, message, emoji)
+            val res = chatRepo.toggleReaction(room.roomType, room.roomId, message.id, currentReactions, emoji, sid)
             if (res.isFailure) {
                 _events.tryEmit(
                     ChatUiEvent.ShowMessage(res.exceptionOrNull()?.localizedMessage ?: "Could not update reaction")
@@ -1015,17 +1261,24 @@ class ChatViewModel(
                 availabilityNote = availabilityNote,
                 picture = picture
             )
-            if (res.isSuccess) {
-                presenceRepo.savePrivacyPreferences(currentUserId, privacy)
-                publishPresenceSnapshot()
-                _events.tryEmit(ChatUiEvent.ShowMessage("Profile & privacy saved"))
-                onDone(true)
-            } else {
+            if (res.isFailure) {
                 _events.tryEmit(
                     ChatUiEvent.ShowMessage(res.exceptionOrNull()?.localizedMessage ?: "Profile update failed")
                 )
                 onDone(false)
+                return@launch
             }
+            val privRes = presenceRepo.savePrivacyPreferences(currentUserId, privacy, _currentSessionId.value)
+            if (privRes.isFailure) {
+                _events.tryEmit(
+                    ChatUiEvent.ShowMessage(privRes.exceptionOrNull()?.localizedMessage ?: "Privacy settings update failed")
+                )
+                onDone(false)
+                return@launch
+            }
+            publishPresenceSnapshot(privacy)
+            _events.tryEmit(ChatUiEvent.ShowMessage("Profile & privacy saved"))
+            onDone(true)
         }
     }
 
@@ -1042,6 +1295,28 @@ class ChatViewModel(
                 deepLinkRoomId = currentUserId
             )
             _events.tryEmit(ChatUiEvent.ShowMessage("Phone number linked to your account"))
+        }
+    }
+
+    fun onPhoneNumberUnlinked() {
+        viewModelScope.launch {
+            val res = chatRepo.syncLinkedPhoneToPrivateInfo(currentUserId, "")
+            if (res.isSuccess) {
+                chatRepo.recordNotificationIfNew(
+                    uid = currentUserId,
+                    notificationId = "phone_unlinked_${System.currentTimeMillis()}",
+                    category = NotificationCategory.SECURITY,
+                    title = "Phone Number Unlinked",
+                    body = "Removed phone verification credential from your account.",
+                    deepLinkType = "security",
+                    deepLinkRoomId = currentUserId
+                )
+                _events.tryEmit(ChatUiEvent.ShowMessage("Phone number unlinked from your account"))
+            } else {
+                _events.tryEmit(
+                    ChatUiEvent.ShowMessage(res.exceptionOrNull()?.localizedMessage ?: "Could not unlink phone")
+                )
+            }
         }
     }
 
@@ -1065,6 +1340,21 @@ class ChatViewModel(
                 _events.tryEmit(ChatUiEvent.ShowMessage("Revoked $count other app session(s)."))
             } else {
                 _events.tryEmit(ChatUiEvent.ShowMessage(res.exceptionOrNull()?.localizedMessage ?: "Failed to revoke sessions"))
+            }
+        }
+    }
+
+    fun revokeAllSessionsGlobally() {
+        viewModelScope.launch {
+            val sid = _currentSessionId.value
+            prepareForSignOut()
+            val res = sessionRepo.revokeAllSessionsGlobally(currentUserId, sid)
+            if (res.isSuccess) {
+                _sessionRevoked.value = true
+                _events.tryEmit(ChatUiEvent.ShowMessage("All device sessions & refresh tokens revoked. Signing out…"))
+            } else {
+                signOutPrepared = false
+                _events.tryEmit(ChatUiEvent.ShowMessage(res.exceptionOrNull()?.localizedMessage ?: "Failed to revoke all sessions"))
             }
         }
     }
@@ -1105,7 +1395,8 @@ class ChatViewModel(
                     notifyBroadcasts = newPrefs.notifyBroadcasts,
                     notifyArcade = newPrefs.notifyArcade,
                     notifySecurity = newPrefs.notifySecurity
-                )
+                ),
+                _currentSessionId.value
             )
         }
     }
@@ -1246,9 +1537,10 @@ class ChatViewModel(
 
     fun adminTogglePin(channelId: String, message: ChatMessage) {
         val me = currentUserProfile.value ?: return
+        val sid = _currentSessionId.value.ifBlank { null }
         viewModelScope.launch {
             val next = !message.pinned
-            val res = adminRepo.togglePinMessage(me.uid, me.name, channelId, message.id, next, currentStaffUids())
+            val res = adminRepo.togglePinMessage(me.uid, me.name, channelId, message.id, next, currentStaffUids(), sid)
             emitResultToast(res, if (next) "Message pinned" else "Message unpinned")
         }
     }
@@ -1278,9 +1570,12 @@ class ChatViewModel(
     }
 
     suspend fun prepareForSignOut() {
+        if (signOutPrepared) return
+        signOutPrepared = true
         clearTypingImmediate()
         val sid = _currentSessionId.value
         if (sid.isNotBlank()) {
+            sessionRepo.clearSessionFcmToken(currentUserId, sid)
             presenceRepo.stopRtdbConnectionTracking(currentUserId, sid)
             presenceRepo.publishDevicePresence(
                 uid = currentUserId,
@@ -1290,6 +1585,8 @@ class ChatViewModel(
                 privacy = privacyPreferences.value
             )
         }
+        sessionRepo.deleteFcmTokenSafely()
+        prefsRepo.setFcmToken("")
     }
 
     private fun emitResultToast(res: Result<Unit>, successMsg: String) {
@@ -1314,6 +1611,9 @@ class ChatViewModel(
             .filterIsInstance<FirebaseFirestoreException>()
             .firstOrNull()
         if (firestoreError == null && error is CancellationException) throw error
+        if (Firebase.auth.currentUser?.uid != currentUserId) {
+            return "Signed out"
+        }
         val rootError = firestoreError ?: error
         Log.w(TAG, "Error in $contextLabel", rootError)
         return rootError.message ?: "Operation failed"

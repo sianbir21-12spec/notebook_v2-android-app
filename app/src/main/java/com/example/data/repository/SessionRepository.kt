@@ -40,10 +40,41 @@ class SessionRepository(
 
     suspend fun fetchFcmTokenSafely(): String {
         return try {
-            FirebaseMessaging.getInstance().token.await().orEmpty().take(512)
+            val token: String = FirebaseMessaging.getInstance().token.await()
+            token.take(512)
         } catch (e: Exception) {
             Log.d(TAG, "FCM token unavailable on this device/build: ${e.message}")
             ""
+        }
+    }
+
+    suspend fun clearSessionFcmToken(uid: String, sessionId: String) {
+        if (sessionId.isBlank() || auth.currentUser?.uid != uid) return
+        try {
+            val ref = db.collection("users").document(uid).collection("sessions").document(sessionId)
+            val snap = ref.get().await()
+            if (snap.exists() && snap.getBoolean("revoked") != true) {
+                ref.update(
+                    mapOf(
+                        "fcmToken" to "",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to clear session FCM token on sign-out: ${e.message}")
+        }
+    }
+
+    suspend fun deleteFcmTokenSafely() {
+        try {
+            FirebaseMessaging.getInstance().deleteToken().await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(TAG, "Failed to delete local FCM registration token cleanly: ${e.message}")
         }
     }
 
@@ -100,6 +131,7 @@ class SessionRepository(
     }
 
     fun observeIsCurrentSessionRevoked(uid: String, sessionId: String): Flow<Boolean> = flow {
+        if (auth.currentUser?.uid != uid || sessionId.isBlank()) return@flow
         val ref = db.collection("users").document(uid).collection("sessions").document(sessionId)
         emitAll(
             ref.snapshots()
@@ -113,6 +145,10 @@ class SessionRepository(
     }
 
     fun observeUserSessions(uid: String): Flow<List<DeviceSession>> = flow {
+        if (auth.currentUser?.uid != uid) {
+            emit(emptyList())
+            return@flow
+        }
         val path = "users/$uid/sessions"
         emitAll(
             db.collection("users").document(uid).collection("sessions")
@@ -172,6 +208,53 @@ class SessionRepository(
                     )
                 ).await()
                 count++
+            }
+            Result.success(count)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, "users/$uid/sessions")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun revokeAllSessionsGlobally(uid: String, currentSessionId: String): Result<Int> {
+        return try {
+            if (auth.currentUser?.uid != uid) {
+                return Result.failure(IllegalStateException("Authenticated UID mismatch."))
+            }
+            val snap = db.collection("users").document(uid).collection("sessions").get().await()
+            val others = snap.documents.filter { it.id != currentSessionId && it.getBoolean("revoked") != true }
+            var count = 0
+            others.forEachIndexed { index, doc ->
+                val updates = mutableMapOf<String, Any>(
+                    "revoked" to true,
+                    "revokedAt" to FieldValue.serverTimestamp(),
+                    "fcmToken" to "",
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (index == 0) {
+                    updates["revokeAllAuthTokens"] = true
+                }
+                doc.reference.update(updates).await()
+                count++
+            }
+            if (others.isEmpty()) {
+                val currentDoc = snap.documents.firstOrNull {
+                    it.id == currentSessionId && it.getBoolean("revoked") != true
+                }
+                if (currentDoc != null) {
+                    currentDoc.reference.update(
+                        mapOf(
+                            "revoked" to true,
+                            "revokedAt" to FieldValue.serverTimestamp(),
+                            "revokeAllAuthTokens" to true,
+                            "fcmToken" to "",
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                    count++
+                }
             }
             Result.success(count)
         } catch (e: CancellationException) {

@@ -2,7 +2,7 @@
   "rules": {
     "status": {
       "$uid": {
-        ".read": "auth != null",
+        ".read": "auth != null && auth.uid == $uid",
         "connections": {
           "$sessionId": {
             ".write": "auth != null && auth.uid == $uid",

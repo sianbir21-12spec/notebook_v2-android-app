@@ -2,6 +2,7 @@ package com.example.ui.settings
 
 import android.Manifest
 import android.os.Build
+import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.border
@@ -39,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,10 +55,12 @@ import androidx.compose.ui.window.Dialog
 import com.example.R
 import com.example.data.preferences.AppLockState
 import com.example.data.preferences.NotificationPreferences
+import com.example.data.preferences.PinVerifyResult
 import com.example.ui.theme.CampusBrightnessMode
 import com.example.ui.theme.CampusThemeMode
 import com.example.ui.theme.LocalCampusPalette
 import com.example.util.NotificationHelper
+import kotlinx.coroutines.launch
 
 @Composable
 fun SettingsDialog(
@@ -69,13 +73,19 @@ fun SettingsDialog(
     onUpdateNotificationPrefs: (NotificationPreferences) -> Unit,
     onConfigureAppLock: (pin: String, biometricEnabled: Boolean) -> Unit,
     onDisableAppLock: () -> Unit,
+    onVerifyCurrentPin: suspend (String) -> PinVerifyResult = { PinVerifyResult(true, 0, 0L) },
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val palette = LocalCampusPalette.current
     var hasNotifPermission by remember { mutableStateOf(NotificationHelper.hasNotificationPermission(context)) }
     var showPinSetup by remember { mutableStateOf(false) }
+    var showDisablePinConfirm by remember { mutableStateOf(false) }
     var pinDraft by remember { mutableStateOf("") }
+    var disablePinDraft by remember { mutableStateOf("") }
+    var disablePinError by remember { mutableStateOf<String?>(null) }
+    var isVerifyingDisablePin by remember { mutableStateOf(false) }
     var bioEnabledDraft by remember(appLockState.biometricEnabled) { mutableStateOf(appLockState.biometricEnabled) }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
@@ -220,7 +230,65 @@ fun SettingsDialog(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
 
-                if (showPinSetup) {
+                if (showDisablePinConfirm) {
+                    OutlinedTextField(
+                        value = disablePinDraft,
+                        onValueChange = { input ->
+                            disablePinDraft = input.filter { it.isDigit() }.take(6)
+                            disablePinError = null
+                        },
+                        label = { Text("Confirm Current PIN to Disable") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("confirm_disable_pin_input")
+                    )
+                    if (!disablePinError.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = disablePinError!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                showDisablePinConfirm = false
+                                disablePinDraft = ""
+                                disablePinError = null
+                            },
+                            enabled = !isVerifyingDisablePin,
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Cancel") }
+                        Button(
+                            onClick = {
+                                isVerifyingDisablePin = true
+                                disablePinError = null
+                                scope.launch {
+                                    val res = onVerifyCurrentPin(disablePinDraft)
+                                    isVerifyingDisablePin = false
+                                    if (res.verified) {
+                                        showDisablePinConfirm = false
+                                        disablePinDraft = ""
+                                        onDisableAppLock()
+                                    } else {
+                                        disablePinDraft = ""
+                                        val rem = ((res.lockoutUntilMs - SystemClock.elapsedRealtime()) / 1000L).coerceAtLeast(0L)
+                                        disablePinError = if (rem > 0L) {
+                                            "Too many attempts. Locked for ${rem}s."
+                                        } else {
+                                            "Incorrect PIN. ${res.failedAttempts} failed attempt(s)."
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = !isVerifyingDisablePin && disablePinDraft.length in 4..6,
+                            modifier = Modifier.weight(1f).testTag("confirm_disable_applock_button")
+                        ) { Text(if (isVerifyingDisablePin) "Verifying…" else "Confirm Disable") }
+                    }
+                } else if (showPinSetup) {
                     OutlinedTextField(
                         value = pinDraft,
                         onValueChange = { input -> pinDraft = input.filter { it.isDigit() }.take(6) },
@@ -267,7 +335,14 @@ fun SettingsDialog(
                             Text(if (appLockState.enabled) "Change PIN" else "Enable App Lock")
                         }
                         if (appLockState.enabled) {
-                            OutlinedButton(onClick = onDisableAppLock) {
+                            OutlinedButton(
+                                onClick = {
+                                    disablePinError = null
+                                    disablePinDraft = ""
+                                    showDisablePinConfirm = true
+                                },
+                                modifier = Modifier.testTag("disable_applock_button")
+                            ) {
                                 Text("Disable", color = palette.dangerRose)
                             }
                         }

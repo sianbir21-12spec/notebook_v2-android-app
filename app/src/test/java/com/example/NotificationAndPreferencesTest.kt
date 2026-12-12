@@ -77,9 +77,74 @@ class NotificationAndPreferencesTest {
         assertTrue(stateAfterSetup.enabled)
         assertTrue(stateAfterSetup.hasPin)
 
-        assertFalse(repo.verifyAndRecordAttempt("0000", nowMs = 1_000_000L))
-        assertEquals(1, repo.appLockStateFlow.first().failedAttempts)
-        assertTrue(repo.verifyAndRecordAttempt("4927", nowMs = 1_001_000L))
+        val r1 = repo.verifyAndRecordAttemptResult("0000", nowMs = 1_000_000L)
+        assertFalse(r1.verified)
+        assertEquals(1, r1.failedAttempts)
+        assertEquals(0L, r1.lockoutUntilMs)
+
+        repeat(3) { idx ->
+            val r = repo.verifyAndRecordAttemptResult("0000", nowMs = 1_000_100L + idx)
+            assertFalse(r.verified)
+            assertEquals(idx + 2, r.failedAttempts)
+        }
+        val r5 = repo.verifyAndRecordAttemptResult("0000", nowMs = 1_000_500L)
+        assertFalse(r5.verified)
+        assertEquals(5, r5.failedAttempts)
+        assertTrue(r5.lockoutUntilMs >= 1_000_500L + 29_000L)
+
+        // Attempt during active lockout must still fail without verifying even with correct PIN
+        val whileLocked = repo.verifyAndRecordAttemptResult("4927", nowMs = 1_001_000L)
+        assertFalse(whileLocked.verified)
+        assertEquals(5, whileLocked.failedAttempts)
+
+        // Once lockout expires, exact PIN succeeds and resets failedAttempts
+        val unlocked = repo.verifyAndRecordAttemptResult("4927", nowMs = 1_040_000L)
+        assertTrue(unlocked.verified)
+        assertEquals(0, unlocked.failedAttempts)
+        assertEquals(0L, unlocked.lockoutUntilMs)
         assertEquals(0, repo.appLockStateFlow.first().failedAttempts)
+    }
+
+    @Test
+    fun `notification deep link intent preserves DM peerUid and room extras`() {
+        val intent = NotificationHelper.buildDeepLinkIntent(
+            context = context,
+            deepLinkType = "dm",
+            deepLinkRoomId = "peer_uid_42"
+        )
+        assertEquals("dm", intent.getStringExtra(NotificationHelper.EXTRA_DEEP_LINK_TYPE))
+        assertEquals("peer_uid_42", intent.getStringExtra(NotificationHelper.EXTRA_DEEP_LINK_ROOM_ID))
+        assertEquals("peer_uid_42", intent.getStringExtra(NotificationHelper.EXTRA_DEEP_LINK_PEER_UID))
+    }
+
+    @Test
+    fun `deterministic DM notification document ID prioritizes messageId and handles fallback`() {
+        assertEquals(
+            "dm_msg_abc_123",
+            NotificationHelper.buildDmNotificationDocId("dm_a_b", "msg_abc_123", 99999L)
+        )
+        assertEquals(
+            "dm_dm_a_b_99999",
+            NotificationHelper.buildDmNotificationDocId("dm_a_b", "", 99999L)
+        )
+    }
+
+    @Test
+    fun `stale pre-reboot lockout timestamp is clamped to bounded duration`() = runBlocking {
+        val repo = PreferencesRepository(context)
+        repo.configureAppLockPin("4927", biometricEnabled = false)
+
+        // Simulate 5 failed attempts at high uptime (e.g., 10_000_000 ms)
+        repeat(5) { idx ->
+            repo.verifyAndRecordAttemptResult("0000", nowMs = 10_000_000L + idx)
+        }
+        // Simulate reboot where elapsedRealtime resets back to 500 ms
+        val postReboot = repo.verifyAndRecordAttemptResult("4927", nowMs = 500L)
+        assertFalse(postReboot.verified)
+        assertTrue(postReboot.lockoutUntilMs <= 500L + 300_000L)
+
+        // After 31 seconds pass post-reboot, correct PIN succeeds cleanly
+        val unlockedAfterClamp = repo.verifyAndRecordAttemptResult("4927", nowMs = 31_500L)
+        assertTrue(unlockedAfterClamp.verified)
     }
 }

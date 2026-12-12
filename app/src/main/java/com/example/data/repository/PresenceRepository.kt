@@ -24,11 +24,14 @@ import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ServerValue
 import com.google.firebase.database.ValueEventListener
+import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.snapshots
+import java.util.Date
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -139,11 +142,16 @@ class PresenceRepository(
                     val connected = snapshot.getValue(Boolean::class.java) ?: false
                     if (connected) {
                         connRef.onDisconnect().removeValue()
+                        val rtdbState = if (initialState == PresenceState.OFFLINE) {
+                            PresenceState.ONLINE.raw
+                        } else {
+                            initialState.raw
+                        }
                         connRef.setValue(
                             mapOf(
-                                "state" to initialState.raw,
+                                "state" to rtdbState,
                                 "platform" to "android",
-                                "updatedAt" to ServerValue.TIMESTAMP
+                                "lastChanged" to ServerValue.TIMESTAMP
                             )
                         )
                     }
@@ -164,14 +172,18 @@ class PresenceRepository(
     fun updateRtdbConnectionState(uid: String, sessionId: String, state: PresenceState) {
         if (!isRtdbConfigured()) return
         try {
-            FirebaseDatabase.getInstance()
+            val ref = FirebaseDatabase.getInstance()
                 .getReference("status/$uid/connections/$sessionId")
-                .updateChildren(
+            if (state == PresenceState.OFFLINE) {
+                ref.removeValue()
+            } else {
+                ref.updateChildren(
                     mapOf(
                         "state" to state.raw,
-                        "updatedAt" to ServerValue.TIMESTAMP
+                        "lastChanged" to ServerValue.TIMESTAMP
                     )
                 )
+            }
         } catch (_: Exception) {
         }
     }
@@ -189,7 +201,11 @@ class PresenceRepository(
         }
     }
 
-    fun observePrivacyPreferences(uid: String): Flow<UserPrivacyPreferences> = flow {
+    fun observePrivacyPreferencesOrNull(uid: String): Flow<UserPrivacyPreferences?> = flow {
+        if (auth.currentUser?.uid != uid) {
+            emit(null)
+            return@flow
+        }
         val docRef = db.collection("users").document(uid).collection("private").document("preferences")
         emitAll(
             docRef.snapshots()
@@ -206,7 +222,14 @@ class PresenceRepository(
         )
     }
 
-    suspend fun savePrivacyPreferences(uid: String, prefs: UserPrivacyPreferences): Result<Unit> {
+    fun observePrivacyPreferences(uid: String): Flow<UserPrivacyPreferences> =
+        observePrivacyPreferencesOrNull(uid).map { it ?: UserPrivacyPreferences(uid = uid) }
+
+    suspend fun savePrivacyPreferences(
+        uid: String,
+        prefs: UserPrivacyPreferences,
+        sessionId: String = ""
+    ): Result<Unit> {
         val path = "users/$uid/private/preferences"
         return try {
             if (auth.currentUser?.uid != uid) return Result.failure(IllegalStateException("Not signed in"))
@@ -241,6 +264,19 @@ class PresenceRepository(
                         "notifySecurity" to prefs.notifySecurity,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
+                ).await()
+            }
+
+            if (sessionId.isNotBlank()) {
+                db.collection("dm_policies").document(uid).set(
+                    mapOf(
+                        "uid" to uid,
+                        "allowDmFromClassmates" to prefs.allowDmFromClassmates,
+                        "campusScope" to CAMPUS_SCOPE_DEFAULT,
+                        "sessionId" to sessionId,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ),
+                    SetOptions.merge()
                 ).await()
             }
             Result.success(Unit)
@@ -288,67 +324,45 @@ class PresenceRepository(
             val (aggState, count) = PresenceAggregator.computeAggregateState(allConns, isHidden)
             val visibility = if (isHidden) "hidden" else "campus"
 
-            val snap = presenceRef.get().await()
-            if (!snap.exists()) {
-                presenceRef.set(
+            presenceRef.set(
+                mapOf(
+                    "uid" to uid,
+                    "campusScope" to CAMPUS_SCOPE_DEFAULT,
+                    "state" to aggState.raw,
+                    "availability" to availability.raw,
+                    "visibility" to visibility,
+                    "activeConnectionCount" to count,
+                    "sessionId" to sessionId,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ),
+                SetOptions.merge()
+            ).await()
+
+            // Physically separate /last_seen/{uid} respecting showLastSeen & showOnlineStatus
+            val lastSeenRef = db.collection("last_seen").document(uid)
+            val lastSeenVisible = privacy.showLastSeen && privacy.showOnlineStatus
+            lastSeenRef.set(
+                if (lastSeenVisible) {
                     mapOf(
                         "uid" to uid,
                         "campusScope" to CAMPUS_SCOPE_DEFAULT,
-                        "state" to aggState.raw,
-                        "availability" to availability.raw,
-                        "visibility" to visibility,
-                        "activeConnectionCount" to count,
+                        "visibleToCampus" to true,
+                        "lastActiveAt" to FieldValue.serverTimestamp(),
                         "sessionId" to sessionId,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                ).await()
-            } else {
-                presenceRef.update(
-                    mapOf(
-                        "state" to aggState.raw,
-                        "availability" to availability.raw,
-                        "visibility" to visibility,
-                        "activeConnectionCount" to count,
-                        "sessionId" to sessionId,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            }
-
-            // Physically separate /last_seen/{uid} respecting showLastSeen
-            val lastSeenRef = db.collection("last_seen").document(uid)
-            val lastSeenSnap = lastSeenRef.get().await()
-            if (privacy.showLastSeen && privacy.showOnlineStatus) {
-                if (!lastSeenSnap.exists()) {
-                    lastSeenRef.set(
-                        mapOf(
-                            "uid" to uid,
-                            "campusScope" to CAMPUS_SCOPE_DEFAULT,
-                            "visibleToCampus" to true,
-                            "lastActiveAt" to FieldValue.serverTimestamp(),
-                            "sessionId" to sessionId,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    ).await()
                 } else {
-                    lastSeenRef.update(
-                        mapOf(
-                            "visibleToCampus" to true,
-                            "lastActiveAt" to FieldValue.serverTimestamp(),
-                            "sessionId" to sessionId,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    ).await()
-                }
-            } else if (lastSeenSnap.exists()) {
-                lastSeenRef.update(
                     mapOf(
+                        "uid" to uid,
+                        "campusScope" to CAMPUS_SCOPE_DEFAULT,
                         "visibleToCampus" to false,
+                        "lastActiveAt" to Timestamp(Date(0L)),
                         "sessionId" to sessionId,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                ).await()
-            }
+                },
+                SetOptions.merge()
+            ).await()
 
             updateRtdbConnectionState(uid, sessionId, deviceState)
             Result.success(Unit)

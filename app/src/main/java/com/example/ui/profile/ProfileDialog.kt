@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -42,6 +43,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,6 +65,8 @@ import com.example.data.model.UserAvailability
 import com.example.data.model.UserPrivacyPreferences
 import com.example.data.model.UserPrivateInfo
 import com.example.data.model.UserProfile
+import com.example.data.repository.PhoneCredentialOutcome
+import com.example.data.repository.unlinkPhoneCredential
 import com.example.ui.auth.PhoneOtpDialog
 import com.example.ui.auth.PhoneOtpMode
 import com.example.ui.components.CampusAvatar
@@ -99,8 +103,10 @@ fun ProfileDialog(
         onDone: (Boolean) -> Unit
     ) -> Unit,
     onPhoneLinked: (String) -> Unit,
+    onPhoneUnlinked: () -> Unit = {},
     onRevokeSession: (String) -> Unit,
     onRevokeAllOtherSessions: () -> Unit,
+    onRevokeAllSessions: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
@@ -116,13 +122,27 @@ fun ProfileDialog(
     var availabilityNote by remember(profile.uid) { mutableStateOf(profile.availabilityNote) }
     var picture by remember(profile.uid) { mutableStateOf(profile.picture) }
 
-    var showOnlineStatus by remember(privacyPreferences) { mutableStateOf(privacyPreferences.showOnlineStatus) }
-    var showLastSeen by remember(privacyPreferences) { mutableStateOf(privacyPreferences.showLastSeen) }
-    var allowDms by remember(privacyPreferences) { mutableStateOf(privacyPreferences.allowDmFromClassmates) }
+    var privacyDirty by remember(profile.uid) { mutableStateOf(false) }
+    var showOnlineStatus by remember(profile.uid) { mutableStateOf(privacyPreferences.showOnlineStatus) }
+    var showLastSeen by remember(profile.uid) { mutableStateOf(privacyPreferences.showLastSeen) }
+    var allowDms by remember(profile.uid) { mutableStateOf(privacyPreferences.allowDmFromClassmates) }
+
+    LaunchedEffect(privacyPreferences) {
+        if (!privacyDirty) {
+            showOnlineStatus = privacyPreferences.showOnlineStatus
+            showLastSeen = privacyPreferences.showLastSeen
+            allowDms = privacyPreferences.allowDmFromClassmates
+        }
+    }
 
     var isSaving by remember { mutableStateOf(false) }
     var uploadError by remember { mutableStateOf<String?>(null) }
+    var phoneActionError by remember { mutableStateOf<String?>(null) }
+    var isUnlinkingPhone by remember { mutableStateOf(false) }
     var showLinkPhoneDialog by remember { mutableStateOf(false) }
+    var linkPhoneMode by remember { mutableStateOf(PhoneOtpMode.LINK_EXISTING_ACCOUNT) }
+    var showUnlinkPhoneConfirm by remember { mutableStateOf(false) }
+    var showRevokeAllConfirm by remember { mutableStateOf(false) }
 
     val fmt = remember { SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()) }
 
@@ -214,7 +234,7 @@ fun ProfileDialog(
                         val selected = picture == preset
                         Box(
                             modifier = Modifier
-                                .size(44.dp)
+                                .size(48.dp)
                                 .clip(CircleShape)
                                 .border(
                                     width = if (selected) 2.5.dp else 1.dp,
@@ -226,7 +246,7 @@ fun ProfileDialog(
                             CampusImage(
                                 source = preset,
                                 contentDescription = "Preset avatar",
-                                modifier = Modifier.size(44.dp).clip(CircleShape)
+                                modifier = Modifier.size(48.dp).clip(CircleShape)
                             )
                         }
                     }
@@ -313,19 +333,28 @@ fun ProfileDialog(
                     title = "Show Online Status",
                     subtitle = "Hide from campus presence directory when disabled",
                     checked = showOnlineStatus,
-                    onCheckedChange = { showOnlineStatus = it }
+                    onCheckedChange = {
+                        privacyDirty = true
+                        showOnlineStatus = it
+                    }
                 )
                 PrivacySwitchRow(
                     title = "Show Last Seen Time",
                     subtitle = "Stops publishing /last_seen visibility to classmates",
                     checked = showLastSeen,
-                    onCheckedChange = { showLastSeen = it }
+                    onCheckedChange = {
+                        privacyDirty = true
+                        showLastSeen = it
+                    }
                 )
                 PrivacySwitchRow(
                     title = "Allow Classmate DMs",
                     subtitle = "Let classmates initiate private threads",
                     checked = allowDms,
-                    onCheckedChange = { allowDms = it }
+                    onCheckedChange = {
+                        privacyDirty = true
+                        allowDms = it
+                    }
                 )
 
                 Spacer(modifier = Modifier.height(14.dp))
@@ -336,20 +365,64 @@ fun ProfileDialog(
                 Spacer(modifier = Modifier.height(6.dp))
                 val linkedPhone = privateInfo?.phoneNumber.orEmpty()
                 if (linkedPhone.isNotBlank()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.Verified, contentDescription = null, tint = palette.onlineGreen, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Verified Phone: $linkedPhone", style = MaterialTheme.typography.bodySmall)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Verified, contentDescription = null, tint = palette.onlineGreen, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Verified: $linkedPhone", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(
+                                onClick = {
+                                    phoneActionError = null
+                                    linkPhoneMode = PhoneOtpMode.UPDATE_LINKED_PHONE
+                                    showLinkPhoneDialog = true
+                                },
+                                enabled = !isUnlinkingPhone,
+                                modifier = Modifier.testTag("change_phone_button")
+                            ) {
+                                Text("Change")
+                            }
+                            TextButton(
+                                onClick = {
+                                    phoneActionError = null
+                                    showUnlinkPhoneConfirm = true
+                                },
+                                enabled = !isUnlinkingPhone,
+                                modifier = Modifier.testTag("unlink_phone_button")
+                            ) {
+                                Text("Unlink", color = palette.dangerRose)
+                            }
+                        }
                     }
                 } else {
                     OutlinedButton(
-                        onClick = { showLinkPhoneDialog = true },
-                        modifier = Modifier.fillMaxWidth().testTag("link_phone_button")
+                        onClick = {
+                            phoneActionError = null
+                            linkPhoneMode = PhoneOtpMode.LINK_EXISTING_ACCOUNT
+                            showLinkPhoneDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("link_phone_button")
                     ) {
                         Icon(Icons.Rounded.PhoneAndroid, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Link Phone Number (SMS OTP)")
                     }
+                }
+                if (!phoneActionError.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = phoneActionError!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))
@@ -448,6 +521,16 @@ fun ProfileDialog(
                     Text(if (isSaving) "Saving…" else "Save Profile & Privacy")
                 }
 
+                Spacer(modifier = Modifier.height(8.dp))
+
+                OutlinedButton(
+                    onClick = { showRevokeAllConfirm = true },
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = palette.dangerRose),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("revoke_all_sessions_button")
+                ) {
+                    Text("Revoke All & Sign Out Everywhere")
+                }
+
                 Spacer(modifier = Modifier.height(10.dp))
 
                 OutlinedButton(
@@ -465,11 +548,84 @@ fun ProfileDialog(
 
     if (showLinkPhoneDialog) {
         PhoneOtpDialog(
-            mode = PhoneOtpMode.LINK_EXISTING_ACCOUNT,
+            mode = linkPhoneMode,
             onDismiss = { showLinkPhoneDialog = false },
             onSuccess = { phone ->
                 showLinkPhoneDialog = false
                 onPhoneLinked(phone)
+            }
+        )
+    }
+
+    if (showUnlinkPhoneConfirm) {
+        AlertDialog(
+            onDismissRequest = { if (!isUnlinkingPhone) showUnlinkPhoneConfirm = false },
+            title = { Text("Unlink Phone Number?") },
+            text = {
+                Text("This removes SMS OTP login from your account. Your profile, Google sign-in, and chats stay intact.")
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !isUnlinkingPhone,
+                    onClick = {
+                        isUnlinkingPhone = true
+                        scope.launch {
+                            when (val outcome = unlinkPhoneCredential()) {
+                                is PhoneCredentialOutcome.Success -> {
+                                    isUnlinkingPhone = false
+                                    showUnlinkPhoneConfirm = false
+                                    onPhoneUnlinked()
+                                }
+                                is PhoneCredentialOutcome.AccountConflict -> {
+                                    isUnlinkingPhone = false
+                                    showUnlinkPhoneConfirm = false
+                                    phoneActionError = outcome.message
+                                }
+                                is PhoneCredentialOutcome.Error -> {
+                                    isUnlinkingPhone = false
+                                    showUnlinkPhoneConfirm = false
+                                    phoneActionError = outcome.message
+                                }
+                            }
+                        }
+                    }
+                ) {
+                    Text("Unlink", color = palette.dangerRose)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isUnlinkingPhone,
+                    onClick = { showUnlinkPhoneConfirm = false }
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showRevokeAllConfirm) {
+        AlertDialog(
+            onDismissRequest = { showRevokeAllConfirm = false },
+            title = { Text("Sign Out Everywhere?") },
+            text = {
+                Text("All active CampusConnect sessions—including this device—will be revoked immediately and refresh tokens invalidated.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showRevokeAllConfirm = false
+                        onDismiss()
+                        onRevokeAllSessions()
+                    }
+                ) {
+                    Text("Sign Out Everywhere", color = palette.dangerRose)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRevokeAllConfirm = false }) {
+                    Text("Cancel")
+                }
             }
         )
     }

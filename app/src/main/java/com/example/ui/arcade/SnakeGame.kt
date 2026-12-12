@@ -59,7 +59,9 @@ private enum class SnakeDir(val dx: Int, val dy: Int) {
 @Composable
 fun SnakeGameView(
     bestScore: Int,
-    onScoreUpdate: (Int) -> Unit,
+    onScoreChange: (Int) -> Unit,
+    onGameOver: (Int) -> Unit,
+    onRestartRun: () -> Unit,
     onShareScore: (Int) -> Unit
 ) {
     val palette = LocalCampusPalette.current
@@ -92,6 +94,7 @@ fun SnakeGameView(
         score = 0
         gameOver = false
         running = true
+        onRestartRun()
     }
 
     LaunchedEffect(running, gameOver) {
@@ -104,14 +107,14 @@ fun SnakeGameView(
             val next = (head.first + dir.dx) to (head.second + dir.dy)
             if (next.first !in 0 until gridSize || next.second !in 0 until gridSize || next in snake.dropLast(1)) {
                 gameOver = true
-                onScoreUpdate(score)
+                onGameOver(score)
             } else {
                 val ate = next == food
                 val updated = if (ate) listOf(next) + snake else listOf(next) + snake.dropLast(1)
                 snake = updated
                 if (ate) {
                     score += 10
-                    onScoreUpdate(score)
+                    onScoreChange(score)
                     food = spawnFood(updated)
                 }
             }

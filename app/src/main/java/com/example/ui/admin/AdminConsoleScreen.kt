@@ -116,6 +116,13 @@ fun AdminConsoleScreen(
 
     BackHandler(enabled = true) { onBackToChat() }
 
+    LaunchedEffect(currentUser?.parsedRole) {
+        val profile = currentUser
+        if (profile != null && !profile.parsedRole.isStaff) {
+            onBackToChat()
+        }
+    }
+
     LaunchedEffect(Unit) {
         viewModel.events.collect { ev ->
             if (ev is ChatUiEvent.ShowMessage) {
@@ -679,9 +686,18 @@ private fun BroadcastTab(
     onClear: () -> Unit
 ) {
     val palette = LocalCampusPalette.current
-    var title by remember(activeTitle) { mutableStateOf(activeTitle) }
-    var message by remember(activeMessage) { mutableStateOf(activeMessage) }
-    var priority by remember(activePriority) { mutableStateOf(activePriority) }
+    var title by remember { mutableStateOf(activeTitle) }
+    var message by remember { mutableStateOf(activeMessage) }
+    var priority by remember { mutableStateOf(activePriority) }
+    var isDirty by remember { mutableStateOf(false) }
+
+    LaunchedEffect(activeTitle, activeMessage, activePriority) {
+        if (!isDirty) {
+            title = activeTitle
+            message = activeMessage
+            priority = activePriority
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -699,7 +715,12 @@ private fun BroadcastTab(
 
         OutlinedTextField(
             value = title,
-            onValueChange = { if (it.length <= 120) title = it },
+            onValueChange = {
+                if (it.length <= 120) {
+                    isDirty = true
+                    title = it
+                }
+            },
             label = { Text("Announcement Title (Optional)") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth().testTag("broadcast_title_input")
@@ -707,7 +728,12 @@ private fun BroadcastTab(
 
         OutlinedTextField(
             value = message,
-            onValueChange = { if (it.length <= 500) message = it },
+            onValueChange = {
+                if (it.length <= 500) {
+                    isDirty = true
+                    message = it
+                }
+            },
             label = { Text("Announcement Message") },
             minLines = 3,
             maxLines = 5,
@@ -718,7 +744,10 @@ private fun BroadcastTab(
             BroadcastPriority.entries.forEach { p ->
                 FilterChip(
                     selected = priority == p,
-                    onClick = { priority = p },
+                    onClick = {
+                        isDirty = true
+                        priority = p
+                    },
                     label = { Text(p.label) }
                 )
             }
@@ -753,7 +782,10 @@ private fun BroadcastTab(
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Button(
-                onClick = { onPublish(title, message, priority) },
+                onClick = {
+                    isDirty = false
+                    onPublish(title, message, priority)
+                },
                 enabled = message.isNotBlank(),
                 modifier = Modifier.weight(1f).height(48.dp).testTag("publish_broadcast_button")
             ) {
@@ -761,7 +793,10 @@ private fun BroadcastTab(
             }
             if (hasActive) {
                 OutlinedButton(
-                    onClick = onClear,
+                    onClick = {
+                        isDirty = false
+                        onClear()
+                    },
                     modifier = Modifier.height(48.dp).testTag("clear_broadcast_button")
                 ) {
                     Text("Clear")

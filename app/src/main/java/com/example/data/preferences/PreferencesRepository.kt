@@ -1,6 +1,7 @@
 package com.example.data.preferences
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -12,9 +13,11 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.security.AppLockCrypto
 import com.example.ui.theme.CampusBrightnessMode
 import com.example.ui.theme.CampusThemeMode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 private val Context.campusDataStore: DataStore<Preferences> by preferencesDataStore(name = "campus_connect_prefs")
@@ -43,6 +46,12 @@ data class AppLockState(
     val pinVerifier: String = "",
     val failedAttempts: Int = 0,
     val lockoutUntilMs: Long = 0L
+)
+
+data class PinVerifyResult(
+    val verified: Boolean,
+    val failedAttempts: Int,
+    val lockoutUntilMs: Long
 )
 
 class PreferencesRepository(private val context: Context) {
@@ -181,7 +190,9 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun configureAppLockPin(pin: String, biometricEnabled: Boolean) {
-        val record = AppLockCrypto.createPinRecord(pin, useKeystore = true)
+        val record = withContext(Dispatchers.Default) {
+            AppLockCrypto.createPinRecord(pin, useKeystore = true)
+        }
         appContext.campusDataStore.edit { prefs ->
             prefs[Keys.APPLOCK_ENABLED] = true
             prefs[Keys.APPLOCK_BIOMETRIC] = biometricEnabled
@@ -202,27 +213,79 @@ class PreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun verifyAndRecordAttempt(candidatePin: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+    suspend fun verifyAndRecordAttempt(
+        candidatePin: String,
+        nowMs: Long = SystemClock.elapsedRealtime()
+    ): Boolean {
+        return verifyAndRecordAttemptResult(candidatePin, nowMs).verified
+    }
+
+    suspend fun verifyAndRecordAttemptResult(
+        candidatePin: String,
+        nowMs: Long = SystemClock.elapsedRealtime()
+    ): PinVerifyResult {
         val state = appLockStateFlow.first()
-        if (nowMs < state.lockoutUntilMs) return false
-        val valid = AppLockCrypto.verifyPin(
-            candidatePin = candidatePin,
-            saltBase64 = state.pinSalt,
-            storedWrappedVerifierBase64 = state.pinVerifier,
-            useKeystore = true
+        val effectiveLockoutUntil = effectiveLockoutUntilMs(
+            lockoutUntilMs = state.lockoutUntilMs,
+            failedAttempts = state.failedAttempts,
+            nowMs = nowMs
         )
+        if (effectiveLockoutUntil != state.lockoutUntilMs && state.lockoutUntilMs > 0L) {
+            appContext.campusDataStore.edit { prefs ->
+                prefs[Keys.APPLOCK_LOCKOUT_UNTIL] = effectiveLockoutUntil
+            }
+        }
+        if (nowMs < effectiveLockoutUntil) {
+            return PinVerifyResult(
+                verified = false,
+                failedAttempts = state.failedAttempts,
+                lockoutUntilMs = effectiveLockoutUntil
+            )
+        }
+        val valid = withContext(Dispatchers.Default) {
+            AppLockCrypto.verifyPin(
+                candidatePin = candidatePin,
+                saltBase64 = state.pinSalt,
+                storedWrappedVerifierBase64 = state.pinVerifier,
+                useKeystore = true
+            )
+        }
+        var updatedAttempts = state.failedAttempts
+        var updatedLockoutUntil = effectiveLockoutUntil
         appContext.campusDataStore.edit { prefs ->
             if (valid) {
+                updatedAttempts = 0
+                updatedLockoutUntil = 0L
                 prefs[Keys.APPLOCK_FAILED_ATTEMPTS] = 0
                 prefs[Keys.APPLOCK_LOCKOUT_UNTIL] = 0L
             } else {
                 val nextAttempts = (prefs[Keys.APPLOCK_FAILED_ATTEMPTS] ?: 0) + 1
                 val lockoutMs = AppLockCrypto.computeLockoutDurationMs(nextAttempts)
+                val nextLockout = if (lockoutMs > 0L) nowMs + lockoutMs else 0L
+                updatedAttempts = nextAttempts
+                updatedLockoutUntil = nextLockout
                 prefs[Keys.APPLOCK_FAILED_ATTEMPTS] = nextAttempts
-                prefs[Keys.APPLOCK_LOCKOUT_UNTIL] = if (lockoutMs > 0L) nowMs + lockoutMs else 0L
+                prefs[Keys.APPLOCK_LOCKOUT_UNTIL] = nextLockout
             }
         }
-        return valid
+        return PinVerifyResult(
+            verified = valid,
+            failedAttempts = updatedAttempts,
+            lockoutUntilMs = updatedLockoutUntil
+        )
+    }
+
+    companion object {
+        private const val MAX_LOCKOUT_DURATION_MS = 300_000L
+
+        fun effectiveLockoutUntilMs(lockoutUntilMs: Long, failedAttempts: Int, nowMs: Long): Long {
+            if (lockoutUntilMs <= 0L) return 0L
+            if (lockoutUntilMs - nowMs > MAX_LOCKOUT_DURATION_MS) {
+                val duration = AppLockCrypto.computeLockoutDurationMs(failedAttempts)
+                return if (duration > 0L) nowMs + duration else 0L
+            }
+            return lockoutUntilMs
+        }
     }
 
     suspend fun setLastWorkerSyncMs(ms: Long) {

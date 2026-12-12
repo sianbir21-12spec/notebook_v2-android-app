@@ -2,12 +2,14 @@ package com.example.data.repository
 
 import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.NoCredentialException
 import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
@@ -19,6 +21,8 @@ import com.google.firebase.FirebaseTooManyRequestsException
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthMissingActivityForRecaptchaException
+import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
 import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
@@ -38,13 +42,138 @@ import java.util.concurrent.TimeUnit
 
 private const val AUTH_TAG = "Auth"
 
+tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
+}
+
 object PhoneAuthValidation {
     private val E164_REGEX = Regex("^\\+[1-9][0-9]{6,14}$")
 
+    private val COUNTRY_NATIONAL_LENGTHS: Map<String, IntRange> = mapOf(
+        "1" to 10..10,
+        "33" to 9..9,
+        "44" to 9..10,
+        "49" to 10..11,
+        "61" to 9..9,
+        "81" to 9..10,
+        "91" to 10..10
+    )
+
+    private val TRUNK_ZERO_COUNTRIES = setOf("33", "44", "49", "61", "81", "91")
+
+    fun maxNationalDigits(countryCode: String): Int {
+        val ccDigits = countryCode.filter { it.isDigit() }
+        if (ccDigits.isEmpty()) return 15
+        COUNTRY_NATIONAL_LENGTHS[ccDigits]?.let { return it.last }
+        return (15 - ccDigits.length).coerceIn(1, 14)
+    }
+
+    fun splitPastedE164(rawInput: String, knownCodes: List<String>): Pair<String, String>? {
+        val trimmed = rawInput.trim()
+        if (!trimmed.startsWith("+")) return null
+        val allDigits = trimmed.filter { it.isDigit() }
+        if (allDigits.isEmpty()) return null
+
+        val knownDigitCodes = knownCodes
+            .map { it to it.filter { ch -> ch.isDigit() } }
+            .filter { it.second.isNotEmpty() }
+            .sortedByDescending { it.second.length }
+
+        for ((code, digits) in knownDigitCodes) {
+            if (allDigits.startsWith(digits) && allDigits.length > digits.length) {
+                val national = stripTrunkZero(digits, allDigits.drop(digits.length))
+                return code to national
+            }
+        }
+
+        val spacedPrefix = Regex("^\\+(\\d{1,3})[\\s\\-()]+(.+)$").matchEntire(trimmed)
+        if (spacedPrefix != null) {
+            val cc = spacedPrefix.groupValues[1]
+            val restDigits = stripTrunkZero(cc, spacedPrefix.groupValues[2].filter { it.isDigit() })
+            return "+$cc" to restDigits
+        }
+        return null
+    }
+
+    private fun stripTrunkZero(ccDigits: String, nationalDigits: String): String {
+        if (ccDigits in TRUNK_ZERO_COUNTRIES && nationalDigits.startsWith("0")) {
+            val stripped = nationalDigits.trimStart('0')
+            if (stripped.length >= 7) return stripped
+        }
+        return nationalDigits
+    }
+
     fun formatE164(countryCode: String, nationalNumber: String): String {
         val ccDigits = countryCode.filter { it.isDigit() }
-        val numDigits = nationalNumber.filter { it.isDigit() }
-        return if (ccDigits.isEmpty() || numDigits.isEmpty()) "" else "+$ccDigits$numDigits"
+        if (ccDigits.isEmpty()) return ""
+
+        val trimmed = nationalNumber.trim()
+        if (trimmed.startsWith("+")) {
+            val fullDigits = trimmed.filter { it.isDigit() }
+            return if (fullDigits.isEmpty()) "" else "+$fullDigits"
+        }
+
+        var numDigits = nationalNumber.filter { it.isDigit() }
+        if (numDigits.isEmpty()) return ""
+
+        numDigits = stripTrunkZero(ccDigits, numDigits)
+
+        val expectedRange = COUNTRY_NATIONAL_LENGTHS[ccDigits]
+        val maxLen = expectedRange?.last ?: (15 - ccDigits.length)
+        val minLen = expectedRange?.first ?: 7
+        if (numDigits.startsWith(ccDigits) &&
+            numDigits.length > maxLen &&
+            numDigits.length - ccDigits.length >= minLen
+        ) {
+            numDigits = stripTrunkZero(ccDigits, numDigits.drop(ccDigits.length))
+        }
+
+        return if (numDigits.isEmpty()) "" else "+$ccDigits$numDigits"
+    }
+
+    fun validatePhoneInput(countryCode: String, nationalNumber: String): String? {
+        val ccDigits = countryCode.filter { it.isDigit() }
+        if (ccDigits.isEmpty() || ccDigits.startsWith("0")) {
+            return "Enter a valid country calling code (e.g. +1 or +91)."
+        }
+        if (nationalNumber.none { it.isDigit() }) return null
+
+        val e164 = formatE164(countryCode, nationalNumber)
+        if (e164.isEmpty()) return null
+
+        val expectedRange = COUNTRY_NATIONAL_LENGTHS[ccDigits]
+        if (expectedRange != null && e164.startsWith("+$ccDigits")) {
+            val nationalLen = e164.length - 1 - ccDigits.length
+            if (nationalLen < expectedRange.first) {
+                val expectedText = if (expectedRange.first == expectedRange.last) {
+                    "${expectedRange.first}"
+                } else {
+                    "${expectedRange.first}–${expectedRange.last}"
+                }
+                return "Too short for +$ccDigits (expected $expectedText digits, got $nationalLen)."
+            }
+            if (nationalLen > expectedRange.last) {
+                return "Too many digits for +$ccDigits (max ${expectedRange.last} local digits, got $nationalLen). Do not repeat the country code."
+            }
+        } else {
+            val totalDigits = e164.removePrefix("+").length
+            if (totalDigits < 7) {
+                return "Phone number is too short (minimum 7 digits including country code)."
+            }
+            if (totalDigits > 15) {
+                return "Phone number is too long (maximum 15 digits including country code)."
+            }
+        }
+
+        return if (isValidE164(e164)) null else "Enter a valid E.164 phone number."
+    }
+
+    fun isValidForCountry(countryCode: String, nationalNumber: String): Boolean {
+        if (nationalNumber.none { it.isDigit() }) return false
+        if (validatePhoneInput(countryCode, nationalNumber) != null) return false
+        return isValidE164(formatE164(countryCode, nationalNumber))
     }
 
     fun isValidE164(phone: String): Boolean = E164_REGEX.matches(phone.trim())
@@ -76,6 +205,65 @@ fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
     awaitClose { removeAuthStateListener(listener) }
 }
 
+internal fun classifyPhoneVerificationFailure(
+    rawMessage: String?,
+    errorCode: String? = null,
+    isInvalidCredentials: Boolean = false,
+    isTooManyRequests: Boolean = false,
+    isMissingActivity: Boolean = false
+): PhoneOtpSendResult.Error {
+    val msg = rawMessage.orEmpty()
+    val code = errorCode.orEmpty()
+    val isTooLong = msg.contains("TOO_LONG", ignoreCase = true)
+    val isTooShort = msg.contains("TOO_SHORT", ignoreCase = true)
+    val isInvalidPhoneNumber = msg.contains("INVALID_PHONE_NUMBER", ignoreCase = true)
+    val isNumberFormatError = isTooLong || isTooShort || isInvalidPhoneNumber
+    val isWebCanceled =
+        code == "ERROR_WEB_CONTEXT_CANCELED" ||
+            msg.contains("web operation was canceled", ignoreCase = true) ||
+            msg.contains("canceled by the user", ignoreCase = true)
+    val isPlayIntegrityOrRecaptcha =
+        isMissingActivity ||
+            isWebCanceled ||
+            msg.contains("Integrity", ignoreCase = true) ||
+            msg.contains("Play Store", ignoreCase = true) ||
+            msg.contains("CANNOT_BIND_TO_SERVICE", ignoreCase = true) ||
+            msg.contains("reCAPTCHA", ignoreCase = true) ||
+            msg.contains("siteKey", ignoreCase = true) ||
+            code == "ERROR_CAPTCHA_CHECK_FAILED" ||
+            code == "ERROR_MISSING_CLIENT_IDENTIFIER"
+    val isConsoleNotConfigured =
+        msg.contains("OPERATION_NOT_ALLOWED", ignoreCase = true) ||
+            msg.contains("app-not-authorized", ignoreCase = true) ||
+            msg.contains("missing", ignoreCase = true) ||
+            code == "ERROR_OPERATION_NOT_ALLOWED" ||
+            code == "ERROR_APP_NOT_AUTHORIZED" ||
+            code == "ERROR_INVALID_APP_CREDENTIAL"
+
+    val userMessage = when {
+        isTooLong ->
+            "Phone number is too long for the selected country code. Enter only your local number without repeating the country code."
+        isTooShort ->
+            "Phone number is too short. Enter all digits of your local phone number."
+        isInvalidPhoneNumber ->
+            "Phone number format is invalid. Check the selected country code and digits."
+        isTooManyRequests ->
+            "SMS quota exceeded for this device/number. Please wait before retrying."
+        isWebCanceled ->
+            "reCAPTCHA verification was canceled before completion. Please finish the browser check or use Google Sign-In."
+        isPlayIntegrityOrRecaptcha ->
+            "App verification (Play Integrity / reCAPTCHA) could not complete on this emulator or Play Store build."
+        isInvalidCredentials ->
+            "Invalid phone number or Firebase Phone Auth configuration error: $msg"
+        else -> msg.ifBlank { "Phone verification failed." }
+    }
+    return PhoneOtpSendResult.Error(
+        message = userMessage,
+        isConsoleConfigHint = !isNumberFormatError &&
+            (isPlayIntegrityOrRecaptcha || isConsoleNotConfigured || isInvalidCredentials)
+    )
+}
+
 fun sendPhoneOtp(
     activity: Activity,
     e164Phone: String,
@@ -93,18 +281,15 @@ fun sendPhoneOtp(
 
         override fun onVerificationFailed(e: FirebaseException) {
             Log.w(AUTH_TAG, "Phone OTP verification failed", e)
-            val msg = when (e) {
-                is FirebaseAuthInvalidCredentialsException ->
-                    "Invalid phone number or Firebase Phone Auth configuration error: ${e.localizedMessage ?: ""}"
-                is FirebaseTooManyRequestsException ->
-                    "SMS quota exceeded for this device/number. Please wait before retrying."
-                else -> e.localizedMessage ?: "Phone verification failed."
-            }
-            val configHint = msg.contains("OPERATION_NOT_ALLOWED", ignoreCase = true) ||
-                msg.contains("app-not-authorized", ignoreCase = true) ||
-                msg.contains("reCAPTCHA", ignoreCase = true) ||
-                msg.contains("missing", ignoreCase = true)
-            onResult(PhoneOtpSendResult.Error(msg, isConsoleConfigHint = configHint))
+            onResult(
+                classifyPhoneVerificationFailure(
+                    rawMessage = e.localizedMessage,
+                    errorCode = (e as? FirebaseAuthException)?.errorCode,
+                    isInvalidCredentials = e is FirebaseAuthInvalidCredentialsException,
+                    isTooManyRequests = e is FirebaseTooManyRequestsException,
+                    isMissingActivity = e is FirebaseAuthMissingActivityForRecaptchaException
+                )
+            )
         }
 
         override fun onCodeSent(
@@ -115,15 +300,28 @@ fun sendPhoneOtp(
         }
     }
 
-    val builder = PhoneAuthOptions.newBuilder(Firebase.auth)
-        .setPhoneNumber(e164Phone)
-        .setTimeout(60L, TimeUnit.SECONDS)
-        .setActivity(activity)
-        .setCallbacks(callbacks)
-    if (resendToken != null) {
-        builder.setForceResendingToken(resendToken)
+    try {
+        val builder = PhoneAuthOptions.newBuilder(Firebase.auth)
+            .setPhoneNumber(e164Phone)
+            .setTimeout(60L, TimeUnit.SECONDS)
+            .setActivity(activity)
+            .setCallbacks(callbacks)
+        if (resendToken != null) {
+            builder.setForceResendingToken(resendToken)
+        }
+        PhoneAuthProvider.verifyPhoneNumber(builder.build())
+    } catch (e: Exception) {
+        Log.w(AUTH_TAG, "Phone OTP failed to start verification", e)
+        onResult(
+            classifyPhoneVerificationFailure(
+                rawMessage = e.localizedMessage,
+                errorCode = (e as? FirebaseAuthException)?.errorCode,
+                isInvalidCredentials = e is FirebaseAuthInvalidCredentialsException,
+                isTooManyRequests = e is FirebaseTooManyRequestsException,
+                isMissingActivity = e is FirebaseAuthMissingActivityForRecaptchaException
+            )
+        )
     }
-    PhoneAuthProvider.verifyPhoneNumber(builder.build())
 }
 
 suspend fun completePhoneSignIn(credential: PhoneAuthCredential): PhoneCredentialOutcome {
@@ -167,6 +365,55 @@ suspend fun linkPhoneCredentialToCurrentUser(credential: PhoneAuthCredential): P
         }
     } catch (e: Exception) {
         PhoneCredentialOutcome.Error(e.localizedMessage ?: "Could not link phone number.")
+    }
+}
+
+suspend fun updateLinkedPhoneCredential(credential: PhoneAuthCredential): PhoneCredentialOutcome {
+    val currentUser = Firebase.auth.currentUser
+        ?: return PhoneCredentialOutcome.Error("You must be signed in to update your phone number.")
+    val expectedUid = currentUser.uid
+    return try {
+        currentUser.updatePhoneNumber(credential).await()
+        currentUser.reload().await()
+        val updated = Firebase.auth.currentUser ?: currentUser
+        PhoneCredentialOutcome.Success(updated.uid.ifBlank { expectedUid }, updated.phoneNumber.orEmpty())
+    } catch (e: FirebaseAuthUserCollisionException) {
+        PhoneCredentialOutcome.AccountConflict(
+            "Phone number already belongs to a different account. Your profile was kept unchanged."
+        )
+    } catch (e: FirebaseAuthInvalidCredentialsException) {
+        PhoneCredentialOutcome.Error("Invalid or expired 6-digit verification code.")
+    } catch (e: FirebaseAuthRecentLoginRequiredException) {
+        PhoneCredentialOutcome.Error("Please sign out and sign back in recently before changing your phone number.")
+    } catch (e: FirebaseAuthException) {
+        PhoneCredentialOutcome.Error(e.localizedMessage ?: "Could not update phone number.")
+    } catch (e: Exception) {
+        PhoneCredentialOutcome.Error(e.localizedMessage ?: "Could not update phone number.")
+    }
+}
+
+suspend fun unlinkPhoneCredential(): PhoneCredentialOutcome {
+    val currentUser = Firebase.auth.currentUser
+        ?: return PhoneCredentialOutcome.Error("You must be signed in to unlink a phone number.")
+    val signInProviders = currentUser.providerData
+        .map { it.providerId }
+        .filter { it.isNotBlank() && it != "firebase" }
+        .distinct()
+    if (signInProviders.size <= 1 && signInProviders.contains(PhoneAuthProvider.PROVIDER_ID)) {
+        return PhoneCredentialOutcome.Error(
+            "Your account only uses Phone sign-in. Sign in with Google before unlinking your phone number."
+        )
+    }
+    return try {
+        val updatedUser = currentUser.unlink(PhoneAuthProvider.PROVIDER_ID).await().user ?: currentUser
+        updatedUser.reload().await()
+        PhoneCredentialOutcome.Success(updatedUser.uid, "")
+    } catch (e: FirebaseAuthRecentLoginRequiredException) {
+        PhoneCredentialOutcome.Error("Please sign out and sign back in recently before unlinking your phone number.")
+    } catch (e: FirebaseAuthException) {
+        PhoneCredentialOutcome.Error(e.localizedMessage ?: "Could not unlink phone number.")
+    } catch (e: Exception) {
+        PhoneCredentialOutcome.Error(e.localizedMessage ?: "Could not unlink phone number.")
     }
 }
 
@@ -226,7 +473,7 @@ fun onGoogleSignInClicked(
         onAuthError("Google Sign-In configuration missing: default_web_client_id not found")
         return
     }
-    val activity = context as? Activity
+    val activity = context.findHostActivity()
     if (activity == null) {
         onAuthError("Unable to find host activity for Google Sign-In")
         return
@@ -250,6 +497,9 @@ fun onGoogleSignInClicked(
         } catch (e: GetCredentialCancellationException) {
             Log.w(AUTH_TAG, "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
             onAuthCancelled()
+        } catch (e: NoCredentialException) {
+            Log.w(AUTH_TAG, "No Google credential available on device: ${e.message}")
+            onAuthError("No Google account is available on this device. Add one in Settings or use Phone OTP.")
         } catch (e: Exception) {
             Log.e(AUTH_TAG, "Google Sign-In failed", e)
             onAuthError(e.localizedMessage ?: "Sign in failed")

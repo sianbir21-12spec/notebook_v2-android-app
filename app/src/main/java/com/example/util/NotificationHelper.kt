@@ -19,6 +19,10 @@ import com.example.data.preferences.NotificationPreferences
 object NotificationHelper {
     const val EXTRA_DEEP_LINK_TYPE = "extra_deep_link_type"
     const val EXTRA_DEEP_LINK_ROOM_ID = "extra_deep_link_room_id"
+    const val EXTRA_DEEP_LINK_PEER_UID = "extra_deep_link_peer_uid"
+    const val EXTRA_FCM_DEEP_LINK_TYPE = "deepLinkType"
+    const val EXTRA_FCM_DEEP_LINK_ROOM_ID = "deepLinkRoomId"
+    const val EXTRA_FCM_PEER_UID = "peerUid"
 
     private const val CHANNEL_MESSAGES = "campus_connect_messages"
     private const val CHANNEL_DMS = "campus_connect_dms"
@@ -77,6 +81,28 @@ object NotificationHelper {
         }
     }
 
+    fun buildDmNotificationDocId(
+        threadId: String,
+        lastMessageId: String,
+        updatedMs: Long
+    ): String {
+        val raw = if (lastMessageId.isNotBlank()) "dm_$lastMessageId" else "dm_${threadId}_$updatedMs"
+        return raw.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(128)
+    }
+
+    fun buildDeepLinkIntent(
+        context: Context,
+        deepLinkType: String,
+        deepLinkRoomId: String
+    ): Intent = Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        putExtra(EXTRA_DEEP_LINK_TYPE, deepLinkType)
+        putExtra(EXTRA_DEEP_LINK_ROOM_ID, deepLinkRoomId)
+        if (deepLinkType == "dm" && !deepLinkRoomId.startsWith("dm_")) {
+            putExtra(EXTRA_DEEP_LINK_PEER_UID, deepLinkRoomId)
+        }
+    }
+
     fun postLocalAlert(
         context: Context,
         title: String,
@@ -88,14 +114,11 @@ object NotificationHelper {
     ) {
         if (!hasNotificationPermission(context)) return
         ensureChannels(context)
-        val launchIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_DEEP_LINK_TYPE, deepLinkType)
-            putExtra(EXTRA_DEEP_LINK_ROOM_ID, deepLinkRoomId)
-        }
+        val launchIntent = buildDeepLinkIntent(context, deepLinkType, deepLinkRoomId)
+        val requestCode = "$deepLinkType:$deepLinkRoomId:$notificationId".hashCode()
         val pendingIntent = PendingIntent.getActivity(
             context,
-            notificationId,
+            requestCode,
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )

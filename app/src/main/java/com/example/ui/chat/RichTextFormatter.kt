@@ -51,7 +51,7 @@ fun formatChatMessageText(
                 }
 
                 token.startsWith("*") && token.endsWith("*") && token.length >= 2 -> {
-                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                    withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
                         append(token.substring(1, token.length - 1))
                     }
                 }

@@ -44,7 +44,9 @@ private data class BrickItem(val row: Int, val col: Int, val color: Color)
 @Composable
 fun BrickBreakerView(
     bestScore: Int,
-    onScoreUpdate: (Int) -> Unit,
+    onScoreChange: (Int) -> Unit,
+    onGameOver: (Int) -> Unit,
+    onRestartRun: () -> Unit,
     onShareScore: (Int) -> Unit
 ) {
     val palette = LocalCampusPalette.current
@@ -88,6 +90,7 @@ fun BrickBreakerView(
         score = 0
         lives = 3
         gameOver = false
+        onRestartRun()
     }
 
     LaunchedEffect(gameOver) {
@@ -99,55 +102,78 @@ fun BrickBreakerView(
             var nvy = vy
 
             if (nx - ballR < 0f) {
-                nx = ballR; nvx = -nvx
+                nx = ballR; nvx = kotlin.math.abs(nvx)
             } else if (nx + ballR > 1f) {
-                nx = 1f - ballR; nvx = -nvx
+                nx = 1f - ballR; nvx = -kotlin.math.abs(nvx)
             }
             if (ny - ballR < 0f) {
-                ny = ballR; nvy = -nvy
+                ny = ballR; nvy = kotlin.math.abs(nvy)
             }
 
-            // Paddle collision
+            // Paddle collision with edge radius and minimum horizontal speed to prevent vertical loops
             if (nvy > 0f && ny + ballR >= paddleY && ny - ballR <= paddleY + 0.03f &&
-                nx in (paddleX - paddleW / 2f)..(paddleX + paddleW / 2f)
+                nx in (paddleX - paddleW / 2f - ballR)..(paddleX + paddleW / 2f + ballR)
             ) {
                 val hitOffset = ((nx - paddleX) / (paddleW / 2f)).coerceIn(-1f, 1f)
-                nvx = hitOffset * 0.018f
+                val rawVx = hitOffset * 0.018f
+                val minVx = 0.0045f
+                nvx = if (kotlin.math.abs(rawVx) < minVx) {
+                    if (hitOffset < 0f) -minVx else minVx
+                } else {
+                    rawVx
+                }
                 nvy = -kotlin.math.abs(nvy)
                 ny = paddleY - ballR
             }
 
-            // Brick collision
+            // Brick collision using axis-of-minimum-penetration reflection
             val brickW = 1f / cols
             val brickH = 0.055f
             val topOffset = 0.08f
             var hitBrick: BrickItem? = null
+            var hitBx = 0f
+            var hitBy = 0f
+            val bw = brickW - 0.016f
             for (b in bricks) {
                 val bx = b.col * brickW + 0.008f
                 val by = topOffset + b.row * (brickH + 0.01f)
-                val bw = brickW - 0.016f
                 if (nx + ballR > bx && nx - ballR < bx + bw && ny + ballR > by && ny - ballR < by + brickH) {
                     hitBrick = b
+                    hitBx = bx
+                    hitBy = by
                     break
                 }
             }
             if (hitBrick != null) {
                 bricks = bricks - hitBrick
-                nvy = -nvy
+                val overlapLeft = (nx + ballR) - hitBx
+                val overlapRight = (hitBx + bw) - (nx - ballR)
+                val overlapTop = (ny + ballR) - hitBy
+                val overlapBottom = (hitBy + brickH) - (ny - ballR)
+                val minOverlapX = minOf(overlapLeft, overlapRight)
+                val minOverlapY = minOf(overlapTop, overlapBottom)
+                if (minOverlapX < minOverlapY) {
+                    nvx = -nvx
+                } else {
+                    nvy = -nvy
+                }
                 score += 20
-                onScoreUpdate(score)
                 if (bricks.isEmpty()) {
                     bricks = initialBricks()
                     score += 100
-                    onScoreUpdate(score)
+                    nx = paddleX
+                    ny = 0.75f
+                    nvx = if (nvx >= 0f) 0.011f else -0.011f
+                    nvy = -0.014f
                 }
+                onScoreChange(score)
             }
 
             if (ny > 1.02f) {
                 lives -= 1
                 if (lives <= 0) {
                     gameOver = true
-                    onScoreUpdate(score)
+                    onGameOver(score)
                 } else {
                     nx = paddleX
                     ny = 0.75f

@@ -45,7 +45,9 @@ private data class CampusPillar(val x: Float, val gapCenterY: Float, val scored:
 @Composable
 fun FlappyCampusView(
     bestScore: Int,
-    onScoreUpdate: (Int) -> Unit,
+    onScoreChange: (Int) -> Unit,
+    onGameOver: (Int) -> Unit,
+    onRestartRun: () -> Unit,
     onShareScore: (Int) -> Unit
 ) {
     val palette = LocalCampusPalette.current
@@ -74,6 +76,7 @@ fun FlappyCampusView(
         score = 0
         started = false
         gameOver = false
+        onRestartRun()
     }
 
     LaunchedEffect(started, gameOver) {
@@ -103,14 +106,14 @@ fun FlappyCampusView(
                 val justScored = !p.scored && nx + 0.055f < birdX
                 if (justScored) {
                     score += 1
-                    onScoreUpdate(score)
+                    onScoreChange(score)
                 }
                 p.copy(x = nx, scored = p.scored || justScored)
             }
             pillars = updated
             if (crashed) {
                 gameOver = true
-                onScoreUpdate(score)
+                onGameOver(score)
             }
         }
     }

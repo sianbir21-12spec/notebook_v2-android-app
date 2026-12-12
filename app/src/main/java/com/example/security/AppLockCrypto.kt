@@ -25,6 +25,10 @@ object AppLockCrypto {
     private const val KEY_LENGTH_BITS = 256
     private const val SALT_BYTES = 16
 
+    private const val VERSION_RAW_FALLBACK: Byte = 0x00
+    private const val VERSION_LEGACY_KEYSTORE: Byte = 0x01
+    private const val VERSION_KEYSTORE_GCM: Byte = 0x02
+
     data class DerivedPinRecord(
         val saltBase64: String,
         val wrappedVerifierBase64: String
@@ -39,7 +43,7 @@ object AppLockCrypto {
         val wrapped = if (useKeystore) {
             wrapWithKeystoreOrFallback(digest)
         } else {
-            digest
+            byteArrayOf(VERSION_RAW_FALLBACK) + digest
         }
         return DerivedPinRecord(
             saltBase64 = Base64.encodeToString(salt, Base64.NO_WRAP),
@@ -63,7 +67,7 @@ object AppLockCrypto {
             val expectedDigest = if (useKeystore) {
                 unwrapWithKeystoreOrFallback(storedBytes)
             } else {
-                storedBytes
+                unwrapRawOnly(storedBytes)
             }
             MessageDigest.isEqual(candidateDigest, expectedDigest)
         } catch (_: Exception) {
@@ -89,17 +93,38 @@ object AppLockCrypto {
     }
 
     private fun wrapWithKeystoreOrFallback(verifierDigest: ByteArray): ByteArray {
-        val key = getOrCreateKeystoreKey() ?: return verifierDigest
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key)
-        val iv = cipher.iv
-        val ciphertext = cipher.doFinal(verifierDigest)
-        // Prefix 0x01 + 1-byte IV len + IV + ciphertext
-        return byteArrayOf(1, iv.size.toByte()) + iv + ciphertext
+        val key = getOrCreateKeystoreKey()
+            ?: return byteArrayOf(VERSION_RAW_FALLBACK) + verifierDigest
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val ciphertext = cipher.doFinal(verifierDigest)
+            // Prefix 0x02 + 1-byte IV len + IV + ciphertext
+            byteArrayOf(VERSION_KEYSTORE_GCM, iv.size.toByte()) + iv + ciphertext
+        } catch (_: Exception) {
+            byteArrayOf(VERSION_RAW_FALLBACK) + verifierDigest
+        }
+    }
+
+    private fun unwrapRawOnly(stored: ByteArray): ByteArray {
+        return if (stored.size == 33 && stored[0] == VERSION_RAW_FALLBACK) {
+            stored.copyOfRange(1, stored.size)
+        } else {
+            stored
+        }
     }
 
     private fun unwrapWithKeystoreOrFallback(stored: ByteArray): ByteArray {
-        if (stored.size > 2 && stored[0] == 1.toByte()) {
+        if (stored.isEmpty()) return stored
+        if (stored[0] == VERSION_RAW_FALLBACK && stored.size == 33) {
+            return stored.copyOfRange(1, stored.size)
+        }
+        val isVersionedKeystore = stored[0] == VERSION_KEYSTORE_GCM && stored.size > 2
+        val isLegacyKeystore = stored[0] == VERSION_LEGACY_KEYSTORE &&
+            stored.size > 14 &&
+            (stored[1].toInt() and 0xFF) == 12
+        if (isVersionedKeystore || isLegacyKeystore) {
             val ivLen = stored[1].toInt() and 0xFF
             if (stored.size > 2 + ivLen) {
                 val iv = stored.copyOfRange(2, 2 + ivLen)

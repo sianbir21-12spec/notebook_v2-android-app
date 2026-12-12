@@ -3,9 +3,12 @@ package com.example.util
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.util.Base64
 import android.util.LruCache
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.math.max
@@ -26,8 +29,8 @@ object ImageUtils {
     }
 
     /**
-     * Reads a picked or captured image URI, scales down to maxDimPx (default 960px),
-     * and compresses to JPEG Base64 data URI keeping size comfortably under Firestore limits.
+     * Reads a picked or captured image URI, normalizes EXIF orientation, scales down to
+     * maxDimPx (default 960px), and compresses to JPEG Base64 data URI under Firestore limits.
      */
     fun encodeUriToDataUri(
         context: Context,
@@ -47,21 +50,22 @@ object ImageUtils {
                 sampleSize *= 2
             }
             val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            val decoded = BitmapFactory.decodeByteArray(inputBytes, 0, inputBytes.size, decodeOpts)
+            val rawDecoded = BitmapFactory.decodeByteArray(inputBytes, 0, inputBytes.size, decodeOpts)
                 ?: return null
+            val oriented = applyExifOrientation(rawDecoded, inputBytes)
 
-            val ratio = maxDimPx.toFloat() / max(decoded.width, decoded.height).toFloat()
+            val ratio = maxDimPx.toFloat() / max(oriented.width, oriented.height).toFloat()
             val scaled = if (ratio < 1f) {
                 Bitmap.createScaledBitmap(
-                    decoded,
-                    (decoded.width * ratio).roundToInt().coerceAtLeast(1),
-                    (decoded.height * ratio).roundToInt().coerceAtLeast(1),
+                    oriented,
+                    (oriented.width * ratio).roundToInt().coerceAtLeast(1),
+                    (oriented.height * ratio).roundToInt().coerceAtLeast(1),
                     true
                 ).also {
-                    if (it !== decoded) decoded.recycle()
+                    if (it !== oriented) oriented.recycle()
                 }
             } else {
-                decoded
+                oriented
             }
 
             var quality = 82
@@ -75,7 +79,7 @@ object ImageUtils {
             } while (encoded.length > maxBase64Bytes && quality >= 30)
 
             scaled.recycle()
-            if (encoded.length > 520_000) null else encoded
+            if (encoded.length > maxBase64Bytes) null else encoded
         } catch (_: Exception) {
             null
         }
@@ -95,6 +99,43 @@ object ImageUtils {
             }
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun applyExifOrientation(bitmap: Bitmap, imageBytes: ByteArray): Bitmap {
+        val orientation = try {
+            ByteArrayInputStream(imageBytes).use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            }
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return bitmap
+        }
+        return try {
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true).also { rotated ->
+                if (rotated !== bitmap) bitmap.recycle()
+            }
+        } catch (_: Exception) {
+            bitmap
         }
     }
 }

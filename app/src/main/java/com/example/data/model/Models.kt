@@ -193,8 +193,20 @@ data class DeviceSession(
     val fcmToken: String = "",
     val revoked: Boolean = false,
     val revokedAt: Timestamp? = null,
+    val revokeAllAuthTokens: Boolean = false,
     @ServerTimestamp val lastActiveAt: Timestamp? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class DmPolicy(
+    @DocumentId val id: String = "",
+    val uid: String = "",
+    val allowDmFromClassmates: Boolean = true,
+    val campusScope: String = CAMPUS_SCOPE_DEFAULT,
+    val sessionId: String = "",
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
@@ -281,6 +293,17 @@ data class TypingStatus(
     val name: String = "",
     val active: Boolean = false,
     val participantUids: List<String> = emptyList(),
+    val sessionId: String? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class MessageReaction(
+    @DocumentId val id: String = "",
+    val uid: String = "",
+    val emojis: List<String> = emptyList(),
+    val sessionId: String? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
@@ -291,6 +314,7 @@ data class DmThread(
     val participantUids: List<String> = emptyList(),
     val lastMessagePreview: String = "",
     val lastSenderUid: String = "",
+    val lastMessageId: String = "",
     val sessionId: String? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null

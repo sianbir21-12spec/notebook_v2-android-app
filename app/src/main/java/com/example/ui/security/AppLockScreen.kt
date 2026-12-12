@@ -1,5 +1,8 @@
 package com.example.ui.security
 
+import android.content.Context
+import android.content.ContextWrapper
+import android.os.SystemClock
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.background
@@ -47,36 +50,51 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.example.data.preferences.AppLockState
+import com.example.data.preferences.PinVerifyResult
+import com.example.data.preferences.PreferencesRepository
 import com.example.ui.theme.LocalCampusPalette
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+private tailrec fun Context.findFragmentActivity(): FragmentActivity? = when (this) {
+    is FragmentActivity -> this
+    is ContextWrapper -> baseContext.findFragmentActivity()
+    else -> null
+}
+
 @Composable
 fun AppLockScreen(
     appLockState: AppLockState,
-    onVerifyPin: suspend (String) -> Boolean,
+    onVerifyPin: suspend (String) -> PinVerifyResult,
     onUnlocked: () -> Unit,
     onSignOutRequested: () -> Unit
 ) {
     val context = LocalContext.current
-    val activity = context as? FragmentActivity
+    val activity = remember(context) { context.findFragmentActivity() }
     val scope = rememberCoroutineScope()
     val palette = LocalCampusPalette.current
 
     var enteredPin by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var isVerifying by remember { mutableStateOf(false) }
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var nowMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    val effectiveLockoutUntilMs = remember(appLockState.lockoutUntilMs, appLockState.failedAttempts) {
+        PreferencesRepository.effectiveLockoutUntilMs(
+            lockoutUntilMs = appLockState.lockoutUntilMs,
+            failedAttempts = appLockState.failedAttempts,
+            nowMs = SystemClock.elapsedRealtime()
+        )
+    }
 
-    val lockoutRemainingSec = ((appLockState.lockoutUntilMs - nowMs) / 1000L).coerceAtLeast(0L)
+    val lockoutRemainingSec = ((effectiveLockoutUntilMs - nowMs) / 1000L).coerceAtLeast(0L)
     val isLockedOut = lockoutRemainingSec > 0L
 
-    LaunchedEffect(appLockState.lockoutUntilMs) {
-        while (System.currentTimeMillis() < appLockState.lockoutUntilMs) {
-            nowMs = System.currentTimeMillis()
+    LaunchedEffect(effectiveLockoutUntilMs) {
+        while (SystemClock.elapsedRealtime() < effectiveLockoutUntilMs) {
+            nowMs = SystemClock.elapsedRealtime()
             delay(500L)
         }
-        nowMs = System.currentTimeMillis()
+        nowMs = SystemClock.elapsedRealtime()
     }
 
     val biometricAvailable = remember(context) {
@@ -124,14 +142,19 @@ fun AppLockScreen(
         isVerifying = true
         errorMsg = null
         scope.launch {
-            val ok = onVerifyPin(pin)
+            val result = onVerifyPin(pin)
             isVerifying = false
-            if (ok) {
+            if (result.verified) {
                 enteredPin = ""
                 onUnlocked()
             } else {
                 enteredPin = ""
-                errorMsg = "Incorrect PIN. ${appLockState.failedAttempts + 1} failed attempt(s)."
+                val remaining = ((result.lockoutUntilMs - SystemClock.elapsedRealtime()) / 1000L).coerceAtLeast(0L)
+                errorMsg = if (remaining > 0L) {
+                    "Too many failed attempts. Locked for ${remaining}s."
+                } else {
+                    "Incorrect PIN. ${result.failedAttempts} failed attempt(s)."
+                }
             }
         }
     }

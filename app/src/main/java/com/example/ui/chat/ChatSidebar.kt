@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -64,6 +65,7 @@ fun ChatSidebar(
     classmates: List<UserProfile>,
     presenceMap: Map<String, PresenceRecord>,
     lastSeenMap: Map<String, LastSeenRecord>,
+    dmPoliciesMap: Map<String, Boolean> = emptyMap(),
     studyGroupFilter: String?,
     activeRoom: ActiveRoom,
     channelUnreads: Map<String, Int>,
@@ -217,6 +219,7 @@ fun ChatSidebar(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .clickable { onSelectChannel(channel.slug) }
                         .testTag("channel_item_${channel.slug}")
@@ -329,6 +332,7 @@ fun ChatSidebar(
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .clickable { onSelectDmPeer(peer.uid) }
                             .testTag("classmate_item_${peer.uid}")
@@ -360,6 +364,8 @@ fun ChatSidebar(
                                         RoleBadge(role = peer.parsedRole)
                                     }
                                 }
+                                val dmsDisabled = currentUser?.parsedRole?.isStaff != true &&
+                                    dmPoliciesMap[peer.uid] == false
                                 val subtitle = when {
                                     peer.banned -> "Suspended"
                                     peer.muted -> "Muted"
@@ -367,6 +373,7 @@ fun ChatSidebar(
                                         append(formatPresenceSubtitle(resolved))
                                         val classTag = peer.studyGroup.ifBlank { peer.major }
                                         if (classTag.isNotBlank()) append(" • $classTag")
+                                        if (dmsDisabled) append(" • DMs off")
                                     }
                                     else -> peer.parsedStatus.label
                                 }
@@ -399,6 +406,7 @@ fun ChatSidebar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .clickable(onClick = onOpenProfile)
                     .padding(horizontal = 14.dp, vertical = 12.dp)
                     .testTag("sidebar_profile_row"),

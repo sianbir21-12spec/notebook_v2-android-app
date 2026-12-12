@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -58,13 +59,13 @@ import java.util.Locale
 
 @Composable
 fun BoundedSearchDialog(
-    onSearch: (String) -> List<GlobalSearchResult>,
+    query: String,
+    results: List<GlobalSearchResult>,
+    onQueryChange: (String) -> Unit,
     onSelectResult: (GlobalSearchResult) -> Unit,
     onDismiss: () -> Unit
 ) {
     val palette = LocalCampusPalette.current
-    var query by remember { mutableStateOf("") }
-    val results = remember(query) { onSearch(query) }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -94,7 +95,7 @@ fun BoundedSearchDialog(
 
                 OutlinedTextField(
                     value = query,
-                    onValueChange = { query = it },
+                    onValueChange = onQueryChange,
                     leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                     placeholder = { Text("Search messages, channels, classmates…") },
                     singleLine = true,
@@ -123,7 +124,7 @@ fun BoundedSearchDialog(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Searches loaded room windows (up to 150 msgs/channel + active DM), channels & classmates without bulk-downloading full history.",
+                            text = "Searches loaded room windows (up to 150 msgs/channel + active DM), DM previews, channels & classmates.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -169,6 +170,7 @@ fun BoundedSearchDialog(
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
                                     .clip(RoundedCornerShape(12.dp))
                                     .border(1.dp, palette.borderSubtle, RoundedCornerShape(12.dp))
                                     .clickable {
@@ -326,6 +328,7 @@ fun NotificationCenterDialog(
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
                                     .clip(RoundedCornerShape(14.dp))
                                     .border(1.dp, palette.borderSubtle, RoundedCornerShape(14.dp))
                                     .clickable {

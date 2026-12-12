@@ -25,15 +25,16 @@ import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -49,8 +50,10 @@ import com.example.data.repository.PhoneAuthValidation
 import com.example.data.repository.PhoneCredentialOutcome
 import com.example.data.repository.PhoneOtpSendResult
 import com.example.data.repository.completePhoneSignIn
+import com.example.data.repository.findHostActivity
 import com.example.data.repository.linkPhoneCredentialToCurrentUser
 import com.example.data.repository.sendPhoneOtp
+import com.example.data.repository.updateLinkedPhoneCredential
 import com.example.ui.theme.LocalCampusPalette
 import com.google.firebase.auth.PhoneAuthProvider
 import kotlinx.coroutines.delay
@@ -58,8 +61,25 @@ import kotlinx.coroutines.launch
 
 enum class PhoneOtpMode {
     SIGN_IN,
-    LINK_EXISTING_ACCOUNT
+    LINK_EXISTING_ACCOUNT,
+    UPDATE_LINKED_PHONE
 }
+
+@Immutable
+private data class PhoneOtpUiState(
+    val selectedCountryCode: String = "+1",
+    val customCountryCode: String = "+",
+    val countryDropdownExpanded: Boolean = false,
+    val nationalNumber: String = "",
+    val otpCode: String = "",
+    val verificationId: String? = null,
+    val resendCooldownSec: Int = 0,
+    val isBusy: Boolean = false,
+    val errorMessage: String? = null,
+    val infoMessage: String? = null
+)
+
+private const val CUSTOM_COUNTRY_KEY = "CUSTOM"
 
 private val COUNTRY_CODES = listOf(
     "+1" to "US / Canada (+1)",
@@ -67,7 +87,8 @@ private val COUNTRY_CODES = listOf(
     "+44" to "UK (+44)",
     "+61" to "Australia (+61)",
     "+49" to "Germany (+49)",
-    "+81" to "Japan (+81)"
+    "+81" to "Japan (+81)",
+    CUSTOM_COUNTRY_KEY to "Other country code (+…)"
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -78,49 +99,75 @@ fun PhoneOtpDialog(
     onSuccess: (phoneNumber: String) -> Unit
 ) {
     val context = LocalContext.current
-    val activity = context as? Activity
+    val activity = remember(context) { context.findHostActivity() }
     val scope = rememberCoroutineScope()
     val palette = LocalCampusPalette.current
 
-    var selectedCountryCode by remember { mutableStateOf("+1") }
-    var countryDropdownExpanded by remember { mutableStateOf(false) }
-    var nationalNumber by remember { mutableStateOf("") }
-    var otpCode by remember { mutableStateOf("") }
-    var verificationId by remember { mutableStateOf<String?>(null) }
+    var uiState by remember { mutableStateOf(PhoneOtpUiState()) }
     var resendToken by remember { mutableStateOf<PhoneAuthProvider.ForceResendingToken?>(null) }
-    var resendCooldownSec by remember { mutableIntStateOf(0) }
-    var isBusy by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-    var infoMessage by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(resendCooldownSec) {
-        if (resendCooldownSec > 0) {
+    LaunchedEffect(uiState.resendCooldownSec) {
+        if (uiState.resendCooldownSec > 0) {
             delay(1000L)
-            resendCooldownSec -= 1
+            uiState = uiState.copy(resendCooldownSec = (uiState.resendCooldownSec - 1).coerceAtLeast(0))
         }
     }
 
-    val fullE164 = remember(selectedCountryCode, nationalNumber) {
-        PhoneAuthValidation.formatE164(selectedCountryCode, nationalNumber)
+    LaunchedEffect(uiState.isBusy, uiState.verificationId) {
+        if (uiState.isBusy && uiState.verificationId == null) {
+            delay(65_000L)
+            if (uiState.isBusy && uiState.verificationId == null) {
+                uiState = uiState.copy(
+                    isBusy = false,
+                    errorMessage = "Verification timed out while waiting for Play Integrity / reCAPTCHA. Try Google Sign-In or test on a device with updated Google Play Services."
+                )
+            }
+        }
+    }
+
+    val effectiveCountryCode = if (uiState.selectedCountryCode == CUSTOM_COUNTRY_KEY) {
+        uiState.customCountryCode
+    } else {
+        uiState.selectedCountryCode
+    }
+    val fullE164 = remember(effectiveCountryCode, uiState.nationalNumber) {
+        PhoneAuthValidation.formatE164(effectiveCountryCode, uiState.nationalNumber)
+    }
+    val phoneValidationError = remember(effectiveCountryCode, uiState.nationalNumber) {
+        PhoneAuthValidation.validatePhoneInput(effectiveCountryCode, uiState.nationalNumber)
+    }
+    val canSendOtp = remember(effectiveCountryCode, uiState.nationalNumber, uiState.isBusy) {
+        !uiState.isBusy && PhoneAuthValidation.isValidForCountry(effectiveCountryCode, uiState.nationalNumber)
     }
 
     suspend fun processOutcome(outcome: PhoneCredentialOutcome) {
-        isBusy = false
         when (outcome) {
-            is PhoneCredentialOutcome.Success -> onSuccess(outcome.phoneNumber.ifBlank { fullE164 })
-            is PhoneCredentialOutcome.AccountConflict -> errorMessage = outcome.message
-            is PhoneCredentialOutcome.Error -> errorMessage = outcome.message
+            is PhoneCredentialOutcome.Success -> {
+                uiState = uiState.copy(isBusy = false)
+                onSuccess(outcome.phoneNumber.ifBlank { fullE164 })
+            }
+            is PhoneCredentialOutcome.AccountConflict -> {
+                uiState = uiState.copy(isBusy = false, errorMessage = outcome.message)
+            }
+            is PhoneCredentialOutcome.Error -> {
+                uiState = uiState.copy(isBusy = false, errorMessage = outcome.message)
+            }
         }
     }
 
     fun triggerSend(isResend: Boolean) {
         if (activity == null) {
-            errorMessage = "Activity context unavailable for Phone Auth."
+            uiState = uiState.copy(errorMessage = "Activity context unavailable for Phone Auth.")
             return
         }
-        errorMessage = null
-        infoMessage = null
-        isBusy = true
+        val validationError = PhoneAuthValidation.validatePhoneInput(effectiveCountryCode, uiState.nationalNumber)
+        if (validationError != null || !PhoneAuthValidation.isValidE164(fullE164)) {
+            uiState = uiState.copy(
+                errorMessage = validationError ?: "Enter a valid phone number before requesting an SMS code."
+            )
+            return
+        }
+        uiState = uiState.copy(errorMessage = null, infoMessage = null, isBusy = true)
         sendPhoneOtp(
             activity = activity,
             e164Phone = fullE164,
@@ -128,35 +175,37 @@ fun PhoneOtpDialog(
         ) { result ->
             when (result) {
                 is PhoneOtpSendResult.CodeSent -> {
-                    isBusy = false
-                    verificationId = result.verificationId
                     resendToken = result.resendToken
-                    resendCooldownSec = 60
-                    infoMessage = "6-digit SMS code sent to $fullE164."
+                    uiState = uiState.copy(
+                        isBusy = false,
+                        verificationId = result.verificationId,
+                        resendCooldownSec = 60,
+                        infoMessage = "6-digit SMS code sent to $fullE164."
+                    )
                 }
                 is PhoneOtpSendResult.AutoVerified -> {
                     scope.launch {
-                        val outcome = if (mode == PhoneOtpMode.LINK_EXISTING_ACCOUNT) {
-                            linkPhoneCredentialToCurrentUser(result.credential)
-                        } else {
-                            completePhoneSignIn(result.credential)
+                        val outcome = when (mode) {
+                            PhoneOtpMode.LINK_EXISTING_ACCOUNT -> linkPhoneCredentialToCurrentUser(result.credential)
+                            PhoneOtpMode.UPDATE_LINKED_PHONE -> updateLinkedPhoneCredential(result.credential)
+                            PhoneOtpMode.SIGN_IN -> completePhoneSignIn(result.credential)
                         }
                         processOutcome(outcome)
                     }
                 }
                 is PhoneOtpSendResult.Error -> {
-                    isBusy = false
-                    errorMessage = if (result.isConsoleConfigHint) {
-                        "${result.message}\n\nNote: Ensure Phone Authentication & SHA-1/Play Integrity are enabled in Firebase Console."
+                    val msg = if (result.isConsoleConfigHint) {
+                        "${result.message}\n\nSetup note: Enable Phone Authentication + SHA-1/SHA-256 (or reCAPTCHA Enterprise) in Firebase Console, and test on a device with Google Play Store updated (emulators without Play Integrity fall back to browser reCAPTCHA). Google Sign-In works immediately."
                     } else {
                         result.message
                     }
+                    uiState = uiState.copy(isBusy = false, errorMessage = msg)
                 }
             }
         }
     }
 
-    Dialog(onDismissRequest = { if (!isBusy) onDismiss() }) {
+    Dialog(onDismissRequest = { if (!uiState.isBusy) onDismiss() }) {
         Surface(
             shape = RoundedCornerShape(24.dp),
             color = palette.surfaceElevated,
@@ -180,72 +229,159 @@ fun PhoneOtpDialog(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (mode == PhoneOtpMode.LINK_EXISTING_ACCOUNT) {
-                                "Link Phone Number"
-                            } else {
-                                "Phone OTP Sign-In"
+                            text = when (mode) {
+                                PhoneOtpMode.LINK_EXISTING_ACCOUNT -> "Link Phone Number"
+                                PhoneOtpMode.UPDATE_LINKED_PHONE -> "Change Phone Number"
+                                PhoneOtpMode.SIGN_IN -> "Phone OTP Sign-In"
                             },
                             style = MaterialTheme.typography.titleLarge
                         )
                     }
-                    IconButton(onClick = onDismiss, enabled = !isBusy) {
+                    IconButton(onClick = onDismiss, enabled = !uiState.isBusy) {
                         Icon(Icons.Rounded.Close, contentDescription = "Close phone verification")
                     }
                 }
 
                 Text(
-                    text = if (mode == PhoneOtpMode.LINK_EXISTING_ACCOUNT) {
-                        "Verify a phone number via Firebase SMS OTP. Your existing Google UID, profile, and chats remain untouched."
-                    } else {
-                        "Sign in securely with a one-time SMS code via Firebase Phone Auth."
+                    text = when (mode) {
+                        PhoneOtpMode.LINK_EXISTING_ACCOUNT ->
+                            "Verify a phone number via Firebase SMS OTP. Your existing Google UID, profile, and chats remain untouched."
+                        PhoneOtpMode.UPDATE_LINKED_PHONE ->
+                            "Verify your new phone number via Firebase SMS OTP to replace the currently linked number on this account."
+                        PhoneOtpMode.SIGN_IN ->
+                            "Sign in securely with a one-time SMS code via Firebase Phone Auth."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                if (verificationId == null) {
+                val currentVerificationId = uiState.verificationId
+                if (currentVerificationId == null) {
                     ExposedDropdownMenuBox(
-                        expanded = countryDropdownExpanded,
-                        onExpandedChange = { countryDropdownExpanded = it }
+                        expanded = uiState.countryDropdownExpanded,
+                        onExpandedChange = { expanded ->
+                            uiState = uiState.copy(countryDropdownExpanded = expanded)
+                        }
                     ) {
                         OutlinedTextField(
-                            value = COUNTRY_CODES.firstOrNull { it.first == selectedCountryCode }?.second
-                                ?: selectedCountryCode,
+                            value = COUNTRY_CODES.firstOrNull { it.first == uiState.selectedCountryCode }?.second
+                                ?: uiState.selectedCountryCode,
                             onValueChange = {},
                             readOnly = true,
                             label = { Text("Country / Region") },
                             trailingIcon = {
-                                ExposedDropdownMenuDefaults.TrailingIcon(expanded = countryDropdownExpanded)
+                                ExposedDropdownMenuDefaults.TrailingIcon(expanded = uiState.countryDropdownExpanded)
                             },
                             modifier = Modifier
-                                .menuAnchor()
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
                                 .fillMaxWidth()
                         )
                         ExposedDropdownMenu(
-                            expanded = countryDropdownExpanded,
-                            onDismissRequest = { countryDropdownExpanded = false }
+                            expanded = uiState.countryDropdownExpanded,
+                            onDismissRequest = { uiState = uiState.copy(countryDropdownExpanded = false) }
                         ) {
                             COUNTRY_CODES.forEach { (code, label) ->
                                 DropdownMenuItem(
                                     text = { Text(label) },
                                     onClick = {
-                                        selectedCountryCode = code
-                                        countryDropdownExpanded = false
+                                        uiState = uiState.copy(
+                                            selectedCountryCode = code,
+                                            countryDropdownExpanded = false
+                                        )
                                     }
                                 )
                             }
                         }
                     }
 
+                    if (uiState.selectedCountryCode == CUSTOM_COUNTRY_KEY) {
+                        OutlinedTextField(
+                            value = uiState.customCountryCode,
+                            onValueChange = { input ->
+                                val digits = input.filter { it.isDigit() }.take(3)
+                                uiState = uiState.copy(customCountryCode = "+$digits")
+                            },
+                            label = { Text("Country Calling Code") },
+                            placeholder = { Text("+33") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("custom_country_code_input")
+                        )
+                    }
+
                     OutlinedTextField(
-                        value = nationalNumber,
+                        value = uiState.nationalNumber,
                         onValueChange = { input ->
-                            nationalNumber = input.filter { it.isDigit() || it == ' ' || it == '-' }.take(18)
+                            val trimmedStart = input.trimStart()
+                            if (trimmedStart.startsWith("+")) {
+                                val knownCodes = COUNTRY_CODES.map { it.first }.filter { it != CUSTOM_COUNTRY_KEY }
+                                val split = PhoneAuthValidation.splitPastedE164(trimmedStart, knownCodes)
+                                if (split != null) {
+                                    val (matchedCode, localDigits) = split
+                                    val isKnown = matchedCode in knownCodes
+                                    val cappedLocal = localDigits.take(PhoneAuthValidation.maxNationalDigits(matchedCode))
+                                    uiState = if (isKnown) {
+                                        uiState.copy(
+                                            selectedCountryCode = matchedCode,
+                                            nationalNumber = cappedLocal,
+                                            errorMessage = null
+                                        )
+                                    } else {
+                                        uiState.copy(
+                                            selectedCountryCode = CUSTOM_COUNTRY_KEY,
+                                            customCountryCode = matchedCode,
+                                            nationalNumber = cappedLocal,
+                                            errorMessage = null
+                                        )
+                                    }
+                                    return@OutlinedTextField
+                                }
+                            }
+
+                            val cleaned = input.filter { it.isDigit() || it == '+' || it == ' ' || it == '-' || it == '(' || it == ')' }
+                            val rawDigits = cleaned.filter { it.isDigit() }
+                            val ccDigits = effectiveCountryCode.filter { it.isDigit() }
+                            val maxDigits = PhoneAuthValidation.maxNationalDigits(effectiveCountryCode)
+                            val isPasteOrAutofill = input.length - uiState.nationalNumber.length > 1
+
+                            val normalized = when {
+                                cleaned.trimStart().startsWith("+") -> cleaned.take(18)
+                                isPasteOrAutofill &&
+                                    ccDigits.isNotEmpty() &&
+                                    rawDigits.startsWith(ccDigits) &&
+                                    rawDigits.length > maxDigits &&
+                                    rawDigits.length - ccDigits.length <= maxDigits ->
+                                    rawDigits.drop(ccDigits.length)
+                                rawDigits.length > maxDigits -> {
+                                    var seenDigits = 0
+                                    buildString {
+                                        for (ch in cleaned) {
+                                            if (ch.isDigit()) {
+                                                if (seenDigits < maxDigits) {
+                                                    append(ch)
+                                                    seenDigits++
+                                                }
+                                            } else if (ch != '+') {
+                                                append(ch)
+                                            }
+                                        }
+                                    }
+                                }
+                                else -> cleaned.replace("+", "")
+                            }
+                            uiState = uiState.copy(nationalNumber = normalized, errorMessage = null)
                         },
                         label = { Text("Phone Number") },
                         placeholder = { Text("555 123 4567") },
+                        isError = phoneValidationError != null && uiState.nationalNumber.isNotBlank(),
                         supportingText = {
-                            if (fullE164.isNotBlank()) Text("E.164 format: $fullE164")
+                            if (phoneValidationError != null && uiState.nationalNumber.isNotBlank()) {
+                                Text(phoneValidationError, color = MaterialTheme.colorScheme.error)
+                            } else if (fullE164.isNotBlank()) {
+                                Text("E.164 format: $fullE164")
+                            }
                         },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                         singleLine = true,
@@ -256,13 +392,13 @@ fun PhoneOtpDialog(
 
                     Button(
                         onClick = { triggerSend(isResend = false) },
-                        enabled = !isBusy && PhoneAuthValidation.isValidE164(fullE164),
+                        enabled = canSendOtp,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
                             .testTag("send_otp_button")
                     ) {
-                        if (isBusy) {
+                        if (uiState.isBusy) {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Sending SMS…")
@@ -274,9 +410,9 @@ fun PhoneOtpDialog(
                     }
                 } else {
                     OutlinedTextField(
-                        value = otpCode,
+                        value = uiState.otpCode,
                         onValueChange = { input ->
-                            otpCode = input.filter { it.isDigit() }.take(6)
+                            uiState = uiState.copy(otpCode = input.filter { it.isDigit() }.take(6))
                         },
                         label = { Text("6-Digit Verification Code") },
                         placeholder = { Text("123456") },
@@ -289,33 +425,35 @@ fun PhoneOtpDialog(
 
                     Button(
                         onClick = {
-                            val vid = verificationId ?: return@Button
-                            errorMessage = null
-                            isBusy = true
-                            val cred = PhoneAuthProvider.getCredential(vid, otpCode)
+                            val code = uiState.otpCode
+                            uiState = uiState.copy(errorMessage = null, isBusy = true)
+                            val cred = PhoneAuthProvider.getCredential(currentVerificationId, code)
                             scope.launch {
-                                val outcome = if (mode == PhoneOtpMode.LINK_EXISTING_ACCOUNT) {
-                                    linkPhoneCredentialToCurrentUser(cred)
-                                } else {
-                                    completePhoneSignIn(cred)
+                                val outcome = when (mode) {
+                                    PhoneOtpMode.LINK_EXISTING_ACCOUNT -> linkPhoneCredentialToCurrentUser(cred)
+                                    PhoneOtpMode.UPDATE_LINKED_PHONE -> updateLinkedPhoneCredential(cred)
+                                    PhoneOtpMode.SIGN_IN -> completePhoneSignIn(cred)
                                 }
                                 processOutcome(outcome)
                             }
                         },
-                        enabled = !isBusy && PhoneAuthValidation.isValidOtpCode(otpCode),
+                        enabled = !uiState.isBusy && PhoneAuthValidation.isValidOtpCode(uiState.otpCode),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
                             .testTag("verify_otp_button")
                     ) {
-                        if (isBusy) {
+                        if (uiState.isBusy) {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Verifying…")
                         } else {
                             Text(
-                                if (mode == PhoneOtpMode.LINK_EXISTING_ACCOUNT) "Verify & Link Phone"
-                                else "Verify & Sign In"
+                                when (mode) {
+                                    PhoneOtpMode.LINK_EXISTING_ACCOUNT -> "Verify & Link Phone"
+                                    PhoneOtpMode.UPDATE_LINKED_PHONE -> "Verify & Update Phone"
+                                    PhoneOtpMode.SIGN_IN -> "Verify & Sign In"
+                                }
                             )
                         }
                     }
@@ -327,42 +465,46 @@ fun PhoneOtpDialog(
                     ) {
                         TextButton(
                             onClick = {
-                                verificationId = null
-                                otpCode = ""
-                                errorMessage = null
+                                uiState = uiState.copy(
+                                    verificationId = null,
+                                    otpCode = "",
+                                    errorMessage = null
+                                )
                             },
-                            enabled = !isBusy
+                            enabled = !uiState.isBusy
                         ) {
                             Text("Change Number")
                         }
                         OutlinedButton(
                             onClick = { triggerSend(isResend = true) },
-                            enabled = !isBusy && resendCooldownSec == 0
+                            enabled = !uiState.isBusy && uiState.resendCooldownSec == 0
                         ) {
                             Text(
-                                if (resendCooldownSec > 0) "Resend (${resendCooldownSec}s)"
+                                if (uiState.resendCooldownSec > 0) "Resend (${uiState.resendCooldownSec}s)"
                                 else "Resend Code"
                             )
                         }
                     }
                 }
 
-                if (!infoMessage.isNullOrBlank()) {
+                val info = uiState.infoMessage
+                if (!info.isNullOrBlank()) {
                     Text(
-                        text = infoMessage!!,
+                        text = info,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
 
-                if (!errorMessage.isNullOrBlank()) {
+                val err = uiState.errorMessage
+                if (!err.isNullOrBlank()) {
                     Surface(
                         color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = errorMessage!!,
+                            text = err,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                             modifier = Modifier.padding(10.dp)

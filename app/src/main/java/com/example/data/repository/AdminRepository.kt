@@ -17,6 +17,7 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -42,30 +43,40 @@ class AdminRepository(
     }
 
     fun observeAuditLogs(currentUid: String, isOwnerAdmin: Boolean): Flow<List<AuditLog>> = flow {
-        val uid = requireUserId()
-        check(uid == currentUid)
+        val uid = auth.currentUser?.uid
+        if (uid == null || uid != currentUid) {
+            emit(emptyList())
+            return@flow
+        }
         val baseQuery = if (isOwnerAdmin) {
             db.collection("audit_logs")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(100)
         } else {
-            db.collection("audit_logs").whereArrayContains("authorizedStaffUids", uid)
+            db.collection("audit_logs")
+                .whereArrayContains("authorizedStaffUids", uid)
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(100)
         }
         emitAll(
             baseQuery.snapshots()
                 .map { snapshot ->
                     snapshot.toObjects(AuditLog::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
-                        .take(100)
                 }
                 .catch { error ->
                     val firestoreError = generateSequence(error) { it.cause }
                         .filterIsInstance<FirebaseFirestoreException>()
                         .firstOrNull()
                     if (firestoreError == null && error is CancellationException) throw error
-                    val ex = firestoreError ?: (error as? Exception)
-                    if (ex != null && auth.currentUser?.uid == uid) {
-                        handleFirestoreError(ex, OperationType.LIST, "audit_logs")
+                    if (auth.currentUser?.uid != uid) {
+                        emit(emptyList())
+                    } else {
+                        val ex = firestoreError ?: (error as? Exception)
+                        if (ex != null) {
+                            handleFirestoreError(ex, OperationType.LIST, "audit_logs")
+                        }
+                        throw error
                     }
-                    throw error
                 }
         )
     }
@@ -119,16 +130,28 @@ class AdminRepository(
             if (newRole == UserRole.STUDENT) {
                 batch.delete(adminRef)
             } else {
-                batch.set(
-                    adminRef,
-                    mapOf(
-                        "uid" to targetUid,
-                        "role" to newRole.raw,
-                        "assignedBy" to uid,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
+                val existingAdmin = adminRef.get().await()
+                if (!existingAdmin.exists()) {
+                    batch.set(
+                        adminRef,
+                        mapOf(
+                            "uid" to targetUid,
+                            "role" to newRole.raw,
+                            "assignedBy" to uid,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
                     )
-                )
+                } else {
+                    batch.update(
+                        adminRef,
+                        mapOf(
+                            "role" to newRole.raw,
+                            "assignedBy" to uid,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
             }
             batch.commit().await()
             writeAuditLog("Role Updated", targetName, "Role changed to ${newRole.label}", uid, actorName, staffUids)
@@ -152,6 +175,8 @@ class AdminRepository(
         val path = "users/$targetUid"
         return try {
             val uid = requireUserId()
+            check(uid == actorUid)
+            require(targetUid != actorUid) { "Cannot mute or unmute your own account." }
             db.collection("users").document(targetUid).update(
                 mapOf(
                     "muted" to muted,
@@ -186,6 +211,8 @@ class AdminRepository(
         val path = "users/$targetUid"
         return try {
             val uid = requireUserId()
+            check(uid == actorUid)
+            require(targetUid != actorUid) { "Cannot ban or unban your own account." }
             db.collection("users").document(targetUid).update(
                 mapOf(
                     "banned" to banned,
@@ -292,6 +319,37 @@ class AdminRepository(
         }
     }
 
+    private suspend fun deleteChannelMessagesPaginated(channelId: String): Int {
+        var totalDeleted = 0
+        val messagesRef = db.collection("channels").document(channelId).collection("messages")
+        while (true) {
+            val page = messagesRef
+                .whereEqualTo("roomType", "channel")
+                .limit(400)
+                .get()
+                .await()
+            if (page.isEmpty) break
+            val batch = db.batch()
+            page.documents.forEach { batch.delete(it.reference) }
+            batch.commit().await()
+            totalDeleted += page.size()
+            if (page.size() < 400) break
+        }
+        return totalDeleted
+    }
+
+    private suspend fun clearActiveTypingInChannel(channelId: String) {
+        val typingRef = db.collection("channels").document(channelId).collection("typing")
+        while (true) {
+            val page = typingRef.whereEqualTo("active", true).limit(400).get().await()
+            if (page.isEmpty) break
+            val batch = db.batch()
+            page.documents.forEach { batch.delete(it.reference) }
+            batch.commit().await()
+            if (page.size() < 400) break
+        }
+    }
+
     suspend fun deleteChannel(
         actorUid: String,
         actorName: String,
@@ -302,8 +360,10 @@ class AdminRepository(
         return try {
             val uid = requireUserId()
             require(channelId != "general") { "Cannot delete #general channel." }
+            val deletedMsgs = deleteChannelMessagesPaginated(channelId)
+            clearActiveTypingInChannel(channelId)
             db.collection("channels").document(channelId).delete().await()
-            writeAuditLog("Deleted Channel", "#$channelId", "Channel removed", uid, actorName, staffUids)
+            writeAuditLog("Deleted Channel", "#$channelId", "Channel removed ($deletedMsgs messages cleaned)", uid, actorName, staffUids)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -322,16 +382,8 @@ class AdminRepository(
         val path = "channels/$channelId/messages"
         return try {
             val uid = requireUserId()
-            val msgs = db.collection("channels").document(channelId).collection("messages")
-                .whereEqualTo("roomType", "channel")
-                .get()
-                .await()
-            val count = msgs.size()
-            msgs.documents.chunked(400).forEach { chunk ->
-                val batch = db.batch()
-                chunk.forEach { batch.delete(it.reference) }
-                batch.commit().await()
-            }
+            val count = deleteChannelMessagesPaginated(channelId)
+            clearActiveTypingInChannel(channelId)
             writeAuditLog("Purged Channel", "#$channelId", "Deleted $count messages", uid, actorName, staffUids)
             Result.success(count)
         } catch (e: CancellationException) {
@@ -386,16 +438,20 @@ class AdminRepository(
         channelId: String,
         messageId: String,
         pinned: Boolean,
-        staffUids: List<String>
+        staffUids: List<String>,
+        sessionId: String? = null
     ): Result<Unit> {
         val path = "channels/$channelId/messages/$messageId"
         return try {
             val uid = requireUserId()
+            val activeSessionId = sessionId?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Active device session required.")
             db.collection("channels").document(channelId)
                 .collection("messages").document(messageId)
                 .update(
                     mapOf(
                         "pinned" to pinned,
+                        "sessionId" to activeSessionId,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 ).await()

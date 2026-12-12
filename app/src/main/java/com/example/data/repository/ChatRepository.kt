@@ -13,6 +13,9 @@ import com.example.data.model.ChatMessage
 import com.example.data.model.DEFAULT_CAMPUS_CHANNELS
 import com.example.data.model.DmPolicy
 import com.example.data.model.DmThread
+import com.example.data.model.GroupChat
+import com.example.data.model.GroupValidation
+import com.example.data.model.MAX_GROUP_MEMBERS
 import com.example.data.model.MessageReaction
 import com.example.data.model.NotificationCategory
 import com.example.data.model.NotificationItem
@@ -41,6 +44,7 @@ import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.snapshots
 import java.util.Date
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -62,6 +66,12 @@ class ChatRepository(
     private fun requireUserId(): String {
         return auth.currentUser?.uid
             ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
+    }
+
+    private fun collectionRootFor(roomType: String): String = when (roomType) {
+        "dm" -> "dm_threads"
+        "group" -> "group_chats"
+        else -> "channels"
     }
 
     /**
@@ -449,6 +459,25 @@ class ChatRepository(
         )
     }
 
+    fun observeGroupChats(uid: String): Flow<List<GroupChat>> = flow {
+        val activeUid = auth.currentUser?.uid
+        if (activeUid == null || activeUid != uid) {
+            emit(emptyList())
+            return@flow
+        }
+        val path = "group_chats"
+        emitAll(
+            db.collection(path)
+                .whereArrayContains("memberUids", uid)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(GroupChat::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.updatedAt ?: it.createdAt ?: Timestamp(0, 0) }
+                }
+                .handleFlowError(OperationType.LIST, path, uid)
+        )
+    }
+
     fun observeReadStates(uid: String): Flow<Map<String, ReadState>> = flow {
         val activeUid = auth.currentUser?.uid
         if (activeUid == null || activeUid != uid) {
@@ -543,6 +572,34 @@ class ChatRepository(
         )
     }
 
+    fun observeGroupMessages(groupId: String): Flow<List<ChatMessage>> = flow {
+        val uid = auth.currentUser?.uid
+        if (uid == null) {
+            emit(emptyList())
+            return@flow
+        }
+        val path = "group_chats/$groupId/messages"
+        emitAll(
+            db.collection("group_chats").document(groupId).collection("messages")
+                .whereArrayContains("participantUids", uid)
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(150)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .reversed()
+                }
+                .catch { error ->
+                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                    if (fe == null && error is CancellationException) throw error
+                    if (fe != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(fe, OperationType.LIST, path)
+                    }
+                    emit(emptyList())
+                }
+        )
+    }
+
     fun observeChannelTyping(channelId: String): Flow<List<TypingStatus>> = flow {
         val uid = auth.currentUser?.uid
         if (uid == null) {
@@ -571,6 +628,28 @@ class ChatRepository(
         val path = "dm_threads/$dmId/typing"
         emitAll(
             db.collection("dm_threads").document(dmId).collection("typing")
+                .whereArrayContains("participantUids", uid)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(TypingStatus::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .filter { it.active && it.uid != uid }
+                }
+                .catch { error ->
+                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                    if (fe == null && error is CancellationException) throw error
+                    emit(emptyList())
+                }
+        )
+    }
+
+    fun observeGroupTyping(groupId: String): Flow<List<TypingStatus>> = flow {
+        val uid = auth.currentUser?.uid
+        if (uid == null) {
+            emit(emptyList())
+            return@flow
+        }
+        emitAll(
+            db.collection("group_chats").document(groupId).collection("typing")
                 .whereArrayContains("participantUids", uid)
                 .snapshots()
                 .map { snapshot ->
@@ -729,6 +808,337 @@ class ChatRepository(
         }
     }
 
+    suspend fun createGroupChat(
+        name: String,
+        icon: String,
+        topic: String,
+        selectedMemberUids: List<String>,
+        creator: UserProfile,
+        sessionId: String? = null
+    ): Result<GroupChat> {
+        val groupId = "grp_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+        val path = "group_chats/$groupId"
+        return try {
+            val uid = requireUserId()
+            check(uid == creator.uid) { "Creator UID mismatch." }
+            val activeSessionId = sessionId?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Active device session required.")
+            val cleanName = name.trim()
+            val cleanTopic = topic.trim()
+            val cleanIcon = icon.trim().ifBlank { "👥" }.take(16)
+            GroupValidation.validateName(cleanName)?.let { throw IllegalArgumentException(it) }
+            GroupValidation.validateTopic(cleanTopic)?.let { throw IllegalArgumentException(it) }
+            val members = (listOf(uid) + selectedMemberUids).filter { it.isNotBlank() }.distinct()
+            GroupValidation.validateMembers(members)?.let { throw IllegalArgumentException(it) }
+
+            val preview = "${creator.name.ifBlank { "Student" }} created the group".take(120)
+            val payload = mapOf(
+                "name" to cleanName,
+                "icon" to cleanIcon,
+                "topic" to cleanTopic,
+                "createdBy" to uid,
+                "memberUids" to members,
+                "adminUids" to listOf(uid),
+                "lastMessagePreview" to preview,
+                "lastSenderUid" to uid,
+                "lastMessageId" to "",
+                "sessionId" to activeSessionId,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.collection("group_chats").document(groupId).set(payload).await()
+            markRoomRead(uid, groupId)
+            Result.success(
+                GroupChat(
+                    id = groupId,
+                    name = cleanName,
+                    icon = cleanIcon,
+                    topic = cleanTopic,
+                    createdBy = uid,
+                    memberUids = members,
+                    adminUids = listOf(uid),
+                    lastMessagePreview = preview,
+                    lastSenderUid = uid,
+                    sessionId = activeSessionId
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun sendGroupMessage(
+        groupId: String,
+        sender: UserProfile,
+        content: String,
+        imageDataUri: String?,
+        replyTo: ChatMessage? = null,
+        sessionId: String? = null
+    ): Result<Unit> {
+        var currentOp = OperationType.GET
+        var currentPath = "group_chats/$groupId"
+        return try {
+            val uid = requireUserId()
+            check(uid == sender.uid) { "Sender UID mismatch." }
+            val activeSessionId = sessionId?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Active device session required.")
+            val trimmed = content.trim().take(2000)
+            require(trimmed.isNotEmpty() || !imageDataUri.isNullOrEmpty()) { "Message cannot be empty." }
+            if (imageDataUri != null) {
+                require(imageDataUri.length <= 550_000) { "Attached photo exceeds size limit." }
+            }
+
+            val groupRef = db.collection("group_chats").document(groupId)
+            val groupSnap = groupRef.get().await()
+            if (!groupSnap.exists()) {
+                throw IllegalStateException("Private group no longer exists.")
+            }
+            val memberUids = (groupSnap.get("memberUids") as? List<*>)
+                ?.filterIsInstance<String>()
+                ?.distinct()
+                .orEmpty()
+            check(uid in memberUids) { "You are no longer a member of this group." }
+
+            val msgRef = groupRef.collection("messages").document()
+            val messageId = msgRef.id
+            val preview = if (trimmed.isNotEmpty()) trimmed.take(120) else "📷 Sent a photo"
+
+            currentOp = OperationType.UPDATE
+            groupRef.update(
+                mapOf(
+                    "lastMessagePreview" to preview,
+                    "lastSenderUid" to uid,
+                    "lastMessageId" to messageId,
+                    "sessionId" to activeSessionId,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+
+            currentOp = OperationType.CREATE
+            currentPath = "group_chats/$groupId/messages"
+            val payload: Map<String, Any> = buildMap {
+                put("roomId", groupId)
+                put("roomType", "group")
+                put("senderUid", uid)
+                put("senderName", sender.name.ifBlank { "Student" }.take(60))
+                put("senderPicture", sender.picture.takeIf { !it.startsWith("data:") && it.length <= 512 }.orEmpty())
+                put("senderRole", sender.parsedRole.raw)
+                put("content", trimmed)
+                if (imageDataUri != null) put("image", imageDataUri)
+                put("pinned", false)
+                put("reactions", emptyMap<String, List<String>>())
+                put("seenBy", listOf(uid))
+                put("participantUids", memberUids)
+                if (replyTo != null && replyTo.id.isNotBlank()) {
+                    put("replyToId", replyTo.id)
+                    put("replyToSenderName", replyTo.senderName.take(60))
+                    put("replyToPreview", replyTo.content.ifBlank { "📷 Photo attachment" }.take(140))
+                }
+                put("sessionId", activeSessionId)
+                put("createdAt", FieldValue.serverTimestamp())
+                put("updatedAt", FieldValue.serverTimestamp())
+            }
+
+            msgRef.set(payload).await()
+            markRoomRead(uid, groupId)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, currentOp, currentPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateGroupDetails(
+        groupId: String,
+        name: String,
+        icon: String,
+        topic: String,
+        sessionId: String?
+    ): Result<Unit> {
+        val groupRef = db.collection("group_chats").document(groupId)
+        return try {
+            requireUserId()
+            val activeSessionId = sessionId?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Active device session required.")
+            val cleanName = name.trim()
+            val cleanTopic = topic.trim()
+            val cleanIcon = icon.trim().ifBlank { "👥" }.take(16)
+            GroupValidation.validateName(cleanName)?.let { throw IllegalArgumentException(it) }
+            GroupValidation.validateTopic(cleanTopic)?.let { throw IllegalArgumentException(it) }
+            groupRef.update(
+                mapOf(
+                    "name" to cleanName,
+                    "icon" to cleanIcon,
+                    "topic" to cleanTopic,
+                    "sessionId" to activeSessionId,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, groupRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun addGroupMembers(
+        groupId: String,
+        uidsToAdd: List<String>,
+        sessionId: String?
+    ): Result<Unit> {
+        val groupRef = db.collection("group_chats").document(groupId)
+        return try {
+            requireUserId()
+            val activeSessionId = sessionId?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Active device session required.")
+            val snap = groupRef.get().await()
+            if (!snap.exists()) throw IllegalStateException("Private group not found.")
+            val currentMembers = (snap.get("memberUids") as? List<*>).orEmpty().filterIsInstance<String>()
+            val merged = (currentMembers + uidsToAdd).filter { it.isNotBlank() }.distinct()
+            if (merged.size > MAX_GROUP_MEMBERS) {
+                throw IllegalArgumentException("Groups support up to $MAX_GROUP_MEMBERS members.")
+            }
+            groupRef.update(
+                mapOf(
+                    "memberUids" to merged,
+                    "sessionId" to activeSessionId,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, groupRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun removeOrLeaveGroupMember(
+        groupId: String,
+        targetUid: String,
+        sessionId: String?
+    ): Result<Boolean> {
+        val groupRef = db.collection("group_chats").document(groupId)
+        return try {
+            requireUserId()
+            val activeSessionId = sessionId?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Active device session required.")
+            val snap = groupRef.get().await()
+            if (!snap.exists()) return Result.success(true)
+            val currentMembers = (snap.get("memberUids") as? List<*>).orEmpty().filterIsInstance<String>()
+            val currentAdmins = (snap.get("adminUids") as? List<*>).orEmpty().filterIsInstance<String>()
+            val remainingMembers = currentMembers.filter { it != targetUid }
+            if (remainingMembers.isEmpty()) {
+                groupRef.delete().await()
+                return Result.success(true)
+            }
+            val remainingAdmins = currentAdmins.filter { it != targetUid && it in remainingMembers }
+                .ifEmpty { listOf(remainingMembers.first()) }
+            groupRef.update(
+                mapOf(
+                    "memberUids" to remainingMembers,
+                    "adminUids" to remainingAdmins,
+                    "sessionId" to activeSessionId,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, groupRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun toggleGroupAdmin(
+        groupId: String,
+        targetUid: String,
+        makeAdmin: Boolean,
+        sessionId: String?
+    ): Result<Unit> {
+        val groupRef = db.collection("group_chats").document(groupId)
+        return try {
+            requireUserId()
+            val activeSessionId = sessionId?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Active device session required.")
+            val snap = groupRef.get().await()
+            if (!snap.exists()) throw IllegalStateException("Private group not found.")
+            val members = (snap.get("memberUids") as? List<*>).orEmpty().filterIsInstance<String>()
+            check(targetUid in members) { "User is not a member of this group." }
+            val currentAdmins = (snap.get("adminUids") as? List<*>).orEmpty().filterIsInstance<String>().toMutableList()
+            if (makeAdmin) {
+                if (targetUid !in currentAdmins) currentAdmins.add(targetUid)
+            } else {
+                check(currentAdmins.size > 1) { "Group must have at least one admin." }
+                currentAdmins.remove(targetUid)
+            }
+            groupRef.update(
+                mapOf(
+                    "adminUids" to currentAdmins.distinct(),
+                    "sessionId" to activeSessionId,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, groupRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteGroupChat(groupId: String): Result<Unit> {
+        val groupRef = db.collection("group_chats").document(groupId)
+        return try {
+            requireUserId()
+            groupRef.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, groupRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun toggleGroupMessagePin(
+        groupId: String,
+        messageId: String,
+        pinned: Boolean,
+        sessionId: String? = null
+    ): Result<Unit> {
+        val docRef = db.collection("group_chats").document(groupId)
+            .collection("messages").document(messageId)
+        return try {
+            requireUserId()
+            val activeSessionId = sessionId?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Active device session required.")
+            docRef.update(
+                mapOf(
+                    "pinned" to pinned,
+                    "sessionId" to activeSessionId,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun editMessage(
         roomType: String,
         roomId: String,
@@ -736,7 +1146,7 @@ class ChatRepository(
         newContent: String,
         sessionId: String? = null
     ): Result<Unit> {
-        val collectionRoot = if (roomType == "dm") "dm_threads" else "channels"
+        val collectionRoot = collectionRootFor(roomType)
         val docRef = db.collection(collectionRoot).document(roomId).collection("messages").document(messageId)
         return try {
             requireUserId()
@@ -771,7 +1181,7 @@ class ChatRepository(
             emit(emptyMap())
             return@flow
         }
-        val collectionRoot = if (roomType == "dm") "dm_threads" else "channels"
+        val collectionRoot = collectionRootFor(roomType)
         emitAll(
             db.collection(collectionRoot).document(roomId)
                 .collection("messages").document(messageId)
@@ -797,7 +1207,7 @@ class ChatRepository(
         emoji: String,
         sessionId: String? = null
     ): Result<Unit> {
-        val collectionRoot = if (roomType == "dm") "dm_threads" else "channels"
+        val collectionRoot = collectionRootFor(roomType)
         val reactionBasePath = "$collectionRoot/$roomId/messages/$messageId/reactions"
         var targetPath = reactionBasePath
         return try {
@@ -916,7 +1326,7 @@ class ChatRepository(
     ): Result<Unit> {
         val uid = auth.currentUser?.uid ?: return Result.success(Unit)
         val activeSessionId = sessionId?.takeIf { it.isNotBlank() } ?: return Result.success(Unit)
-        val collectionRoot = if (roomType == "dm") "dm_threads" else "channels"
+        val collectionRoot = collectionRootFor(roomType)
         return try {
             val unseen = messages.filter { it.senderUid != uid && uid !in it.seenBy && it.seenBy.size < 100 }.takeLast(10)
             if (unseen.isEmpty()) return Result.success(Unit)
@@ -1025,6 +1435,40 @@ class ChatRepository(
         }
     }
 
+    suspend fun setGroupTypingStatus(
+        groupId: String,
+        uid: String,
+        name: String,
+        active: Boolean,
+        sessionId: String? = null
+    ) {
+        val path = "group_chats/$groupId/typing/$uid"
+        try {
+            val sid = sessionId?.takeIf { it.isNotBlank() } ?: return
+            if (auth.currentUser?.uid != uid) return
+            val groupRef = db.collection("group_chats").document(groupId)
+            val snap = groupRef.get().await()
+            if (!snap.exists()) return
+            val members = (snap.get("memberUids") as? List<*>).orEmpty().filterIsInstance<String>()
+            if (uid !in members || members.size !in 1..MAX_GROUP_MEMBERS) return
+            groupRef.collection("typing").document(uid)
+                .set(
+                    mapOf(
+                        "uid" to uid,
+                        "name" to name.ifBlank { "Student" }.take(60),
+                        "active" to active,
+                        "participantUids" to members,
+                        "sessionId" to sid,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+        }
+    }
+
     suspend fun updateFullUserProfile(
         uid: String,
         name: String,
@@ -1075,7 +1519,7 @@ class ChatRepository(
     }
 
     suspend fun deleteOwnMessage(roomType: String, roomId: String, messageId: String): Result<Unit> {
-        val collectionRoot = if (roomType == "dm") "dm_threads" else "channels"
+        val collectionRoot = collectionRootFor(roomType)
         val docRef = db.collection(collectionRoot).document(roomId).collection("messages").document(messageId)
         return try {
             requireUserId()

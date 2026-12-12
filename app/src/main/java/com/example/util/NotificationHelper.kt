@@ -33,6 +33,7 @@ object NotificationHelper {
     fun channelIdFor(category: NotificationCategory): String = when (category) {
         NotificationCategory.MESSAGE -> CHANNEL_MESSAGES
         NotificationCategory.DM -> CHANNEL_DMS
+        NotificationCategory.GROUP -> CHANNEL_DMS
         NotificationCategory.BROADCAST -> CHANNEL_BROADCASTS
         NotificationCategory.ARCADE -> CHANNEL_ARCADE
         NotificationCategory.SECURITY -> CHANNEL_SECURITY
@@ -40,7 +41,8 @@ object NotificationHelper {
 
     fun shouldNotifyCategory(prefs: NotificationPreferences, category: NotificationCategory): Boolean = when (category) {
         NotificationCategory.MESSAGE -> prefs.notifyInactiveChannels
-        NotificationCategory.DM -> prefs.notifyDirectMessages
+        NotificationCategory.DM,
+        NotificationCategory.GROUP -> prefs.notifyDirectMessages
         NotificationCategory.BROADCAST -> prefs.notifyBroadcasts
         NotificationCategory.ARCADE -> prefs.notifyArcade
         NotificationCategory.SECURITY -> prefs.notifySecurity
@@ -126,6 +128,7 @@ object NotificationHelper {
         val channelId = channelIdFor(category)
         val priority = when (category) {
             NotificationCategory.DM,
+            NotificationCategory.GROUP,
             NotificationCategory.BROADCAST,
             NotificationCategory.SECURITY -> NotificationCompat.PRIORITY_HIGH
             NotificationCategory.ARCADE -> NotificationCompat.PRIORITY_LOW

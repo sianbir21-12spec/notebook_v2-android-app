@@ -74,6 +74,7 @@ enum class BroadcastPriority(val raw: String, val label: String) {
 enum class NotificationCategory(val raw: String, val label: String) {
     MESSAGE("message", "Channels"),
     DM("dm", "Direct Messages"),
+    GROUP("group", "Private Groups"),
     BROADCAST("broadcast", "Broadcasts"),
     ARCADE("arcade", "Arcade"),
     SECURITY("security", "Security");
@@ -320,6 +321,42 @@ data class DmThread(
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
+const val MAX_GROUP_MEMBERS = 25
+
+@Keep
+@IgnoreExtraProperties
+data class GroupChat(
+    @DocumentId val id: String = "",
+    val name: String = "",
+    val icon: String = "👥",
+    val topic: String = "",
+    val createdBy: String = "",
+    val memberUids: List<String> = emptyList(),
+    val adminUids: List<String> = emptyList(),
+    val lastMessagePreview: String = "",
+    val lastSenderUid: String = "",
+    val lastMessageId: String = "",
+    val sessionId: String? = null,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+data class LocalBookmark(
+    val messageId: String,
+    val roomId: String,
+    val roomType: String,
+    val roomLabel: String,
+    val peerUid: String? = null,
+    val senderName: String,
+    val excerpt: String,
+    val hasImage: Boolean = false,
+    val messageTimestampMs: Long = 0L,
+    val savedAtMs: Long = 0L
+) {
+    val key: String get() = "${roomType}_${roomId}_$messageId"
+}
+
 @Keep
 @IgnoreExtraProperties
 data class BroadcastAnnouncement(
@@ -394,6 +431,35 @@ sealed interface ActiveRoom {
     data class DirectMessageRoom(val dmId: String, val peerUid: String) : ActiveRoom {
         override val roomId: String get() = dmId
         override val roomType: String get() = "dm"
+    }
+
+    data class GroupRoom(val groupId: String) : ActiveRoom {
+        override val roomId: String get() = groupId
+        override val roomType: String get() = "group"
+    }
+}
+
+object GroupValidation {
+    fun validateName(name: String): String? {
+        val trimmed = name.trim()
+        return when {
+            trimmed.length < 2 -> "Group name must be at least 2 characters."
+            trimmed.length > 50 -> "Group name must be 50 characters or fewer."
+            else -> null
+        }
+    }
+
+    fun validateTopic(topic: String): String? {
+        return if (topic.trim().length > 120) "Topic must be 120 characters or fewer." else null
+    }
+
+    fun validateMembers(memberUids: List<String>): String? {
+        val unique = memberUids.filter { it.isNotBlank() }.distinct()
+        return when {
+            unique.size < 2 -> "Select at least 1 classmate to start a group."
+            unique.size > MAX_GROUP_MEMBERS -> "Groups support up to $MAX_GROUP_MEMBERS members."
+            else -> null
+        }
     }
 }
 

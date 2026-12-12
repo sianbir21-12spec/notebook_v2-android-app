@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.model.LocalBookmark
 import com.example.security.AppLockCrypto
 import com.example.ui.theme.CampusBrightnessMode
 import com.example.ui.theme.CampusThemeMode
@@ -18,6 +19,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.UUID
 
 private val Context.campusDataStore: DataStore<Preferences> by preferencesDataStore(name = "campus_connect_prefs")
@@ -277,6 +280,7 @@ class PreferencesRepository(private val context: Context) {
 
     companion object {
         private const val MAX_LOCKOUT_DURATION_MS = 300_000L
+        const val MAX_LOCAL_BOOKMARKS = 200
 
         fun effectiveLockoutUntilMs(lockoutUntilMs: Long, failedAttempts: Int, nowMs: Long): Long {
             if (lockoutUntilMs <= 0L) return 0L
@@ -285,6 +289,102 @@ class PreferencesRepository(private val context: Context) {
                 return if (duration > 0L) nowMs + duration else 0L
             }
             return lockoutUntilMs
+        }
+
+        private fun bookmarksKeyFor(uid: String): Preferences.Key<String> {
+            val safeUid = uid.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(128).ifBlank { "default" }
+            return stringPreferencesKey("local_bookmarks_$safeUid")
+        }
+
+        internal fun encodeBookmarksJson(bookmarks: List<LocalBookmark>): String {
+            val arr = JSONArray()
+            bookmarks.take(MAX_LOCAL_BOOKMARKS).forEach { b ->
+                val obj = JSONObject().apply {
+                    put("messageId", b.messageId)
+                    put("roomId", b.roomId)
+                    put("roomType", b.roomType)
+                    put("roomLabel", b.roomLabel)
+                    if (!b.peerUid.isNullOrBlank()) put("peerUid", b.peerUid)
+                    put("senderName", b.senderName)
+                    put("excerpt", b.excerpt)
+                    put("hasImage", b.hasImage)
+                    put("messageTimestampMs", b.messageTimestampMs)
+                    put("savedAtMs", b.savedAtMs)
+                }
+                arr.put(obj)
+            }
+            return arr.toString()
+        }
+
+        internal fun decodeBookmarksJson(raw: String?): List<LocalBookmark> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return try {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val messageId = obj.optString("messageId", "")
+                        val roomId = obj.optString("roomId", "")
+                        val roomType = obj.optString("roomType", "")
+                        if (messageId.isBlank() || roomId.isBlank() || roomType.isBlank()) continue
+                        add(
+                            LocalBookmark(
+                                messageId = messageId,
+                                roomId = roomId,
+                                roomType = roomType,
+                                roomLabel = obj.optString("roomLabel", roomId),
+                                peerUid = obj.optString("peerUid", "").takeIf { it.isNotBlank() },
+                                senderName = obj.optString("senderName", "Student"),
+                                excerpt = obj.optString("excerpt", ""),
+                                hasImage = obj.optBoolean("hasImage", false),
+                                messageTimestampMs = obj.optLong("messageTimestampMs", 0L),
+                                savedAtMs = obj.optLong("savedAtMs", 0L)
+                            )
+                        )
+                    }
+                }.sortedByDescending { it.savedAtMs }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
+
+    fun observeLocalBookmarks(uid: String): Flow<List<LocalBookmark>> =
+        appContext.campusDataStore.data.map { prefs ->
+            decodeBookmarksJson(prefs[bookmarksKeyFor(uid)])
+        }
+
+    suspend fun toggleLocalBookmark(uid: String, bookmark: LocalBookmark): Boolean {
+        val key = bookmarksKeyFor(uid)
+        var added = false
+        appContext.campusDataStore.edit { prefs ->
+            val current = decodeBookmarksJson(prefs[key]).toMutableList()
+            val existingIdx = current.indexOfFirst { it.key == bookmark.key }
+            if (existingIdx >= 0) {
+                current.removeAt(existingIdx)
+                added = false
+            } else {
+                val entry = if (bookmark.savedAtMs > 0L) bookmark else bookmark.copy(savedAtMs = System.currentTimeMillis())
+                current.add(0, entry)
+                added = true
+            }
+            prefs[key] = encodeBookmarksJson(current.sortedByDescending { it.savedAtMs }.take(MAX_LOCAL_BOOKMARKS))
+        }
+        return added
+    }
+
+    suspend fun removeLocalBookmark(uid: String, bookmarkKey: String) {
+        val key = bookmarksKeyFor(uid)
+        appContext.campusDataStore.edit { prefs ->
+            val updated = decodeBookmarksJson(prefs[key]).filterNot { it.key == bookmarkKey }
+            prefs[key] = encodeBookmarksJson(updated)
+        }
+    }
+
+    suspend fun clearLocalBookmarks(uid: String) {
+        val key = bookmarksKeyFor(uid)
+        appContext.campusDataStore.edit { prefs ->
+            prefs.remove(key)
         }
     }
 

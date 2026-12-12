@@ -1829,5 +1829,287 @@ test("Fail-closed userNotBanned, owner admin protection, and slimmed message sen
   );
 });
 
+test("Private multi-person group chats enforce membership, admin/leave rules, bounds, and notifications", async () => {
+  const now = tsNowMinus(5000);
+  const CAROL_UID = "carol_group_uid";
+  const OUTSIDER_UID = "outsider_group_uid";
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@school.edu",
+    email_verified: true,
+  }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, {
+    email: "bob@school.edu",
+    email_verified: true,
+  }).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, {
+    email: "carol@school.edu",
+    email_verified: true,
+  }).firestore();
+  const outsiderDb = testEnv.authenticatedContext(OUTSIDER_UID, {
+    email: "outsider@school.edu",
+    email_verified: true,
+  }).firestore();
+
+  const users = [
+    [aliceDb, ALICE_UID, "Alice"],
+    [bobDb, BOB_UID, "Bob"],
+    [carolDb, CAROL_UID, "Carol"],
+    [outsiderDb, OUTSIDER_UID, "Outsider"],
+  ];
+  for (const [db, uid, name] of users) {
+    await assertSucceeds(
+      db.collection("users").doc(uid).set({
+        uid,
+        name,
+        picture: "",
+        status: "online",
+        role: "student",
+        muted: false,
+        banned: false,
+        campusScope: "campus_default",
+        lastSeen: now,
+        createdAt: now,
+        updatedAt: now,
+      })
+    );
+  }
+  const sidAlice = "sess_alice_grp";
+  const sidBob = "sess_bob_grp";
+  const sidCarol = "sess_carol_grp";
+  const sidOutsider = "sess_out_grp";
+  await seedActiveSession(aliceDb, ALICE_UID, sidAlice, now);
+  await seedActiveSession(bobDb, BOB_UID, sidBob, now);
+  await seedActiveSession(carolDb, CAROL_UID, sidCarol, now);
+  await seedActiveSession(outsiderDb, OUTSIDER_UID, sidOutsider, now);
+
+  const groupId = "grp_study_physics";
+  const groupRef = (db) => db.collection("group_chats").doc(groupId);
+
+  // Reject single-member group on create (must be 2..25 members)
+  await assertFails(
+    groupRef(aliceDb).set({
+      name: "Solo Group",
+      icon: "📚",
+      topic: "Physics",
+      createdBy: ALICE_UID,
+      memberUids: [ALICE_UID],
+      adminUids: [ALICE_UID],
+      lastMessagePreview: "created",
+      lastSenderUid: ALICE_UID,
+      lastMessageId: "",
+      sessionId: sidAlice,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Reject >25 members on create
+  const tooManyMembers = [ALICE_UID, ...Array.from({ length: 25 }, (_, i) => `u_${i}`)];
+  await assertFails(
+    groupRef(aliceDb).set({
+      name: "Huge Group",
+      icon: "📚",
+      topic: "Too large",
+      createdBy: ALICE_UID,
+      memberUids: tooManyMembers,
+      adminUids: [ALICE_UID],
+      lastMessagePreview: "created",
+      lastSenderUid: ALICE_UID,
+      lastMessageId: "",
+      sessionId: sidAlice,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Alice creates a valid 3-person private group with Bob and Carol
+  await assertSucceeds(
+    groupRef(aliceDb).set({
+      name: "AP Physics Crew",
+      icon: "🧪",
+      topic: "Lab reports & problem sets",
+      createdBy: ALICE_UID,
+      memberUids: [ALICE_UID, BOB_UID, CAROL_UID],
+      adminUids: [ALICE_UID],
+      lastMessagePreview: "Alice created the group",
+      lastSenderUid: ALICE_UID,
+      lastMessageId: "",
+      sessionId: sidAlice,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Outsider cannot read, list, write, or post into the private group
+  await assertFails(groupRef(outsiderDb).get());
+  await assertFails(
+    outsiderDb.collection("group_chats").where("memberUids", "array-contains", ALICE_UID).get()
+  );
+  await assertFails(
+    groupRef(outsiderDb).collection("messages").doc("msg_out").set({
+      roomId: groupId,
+      roomType: "group",
+      senderUid: OUTSIDER_UID,
+      senderName: "Outsider",
+      senderPicture: "",
+      senderRole: "student",
+      content: "Sneaking in",
+      pinned: false,
+      reactions: {},
+      seenBy: [OUTSIDER_UID],
+      participantUids: [ALICE_UID, BOB_UID, CAROL_UID],
+      sessionId: sidOutsider,
+      createdAt: tsNowMinus(4000),
+      updatedAt: tsNowMinus(4000),
+    })
+  );
+
+  // Member Bob can read group and send a message + update preview
+  await assertSucceeds(groupRef(bobDb).get());
+  await assertSucceeds(
+    groupRef(bobDb).update({
+      lastMessagePreview: "Meet in lab B2",
+      lastSenderUid: BOB_UID,
+      lastMessageId: "gmsg_1",
+      sessionId: sidBob,
+      updatedAt: tsNowMinus(3500),
+    })
+  );
+  await assertSucceeds(
+    groupRef(bobDb).collection("messages").doc("gmsg_1").set({
+      roomId: groupId,
+      roomType: "group",
+      senderUid: BOB_UID,
+      senderName: "Bob",
+      senderPicture: "",
+      senderRole: "student",
+      content: "Meet in lab B2",
+      pinned: false,
+      reactions: {},
+      seenBy: [BOB_UID],
+      participantUids: [ALICE_UID, BOB_UID, CAROL_UID],
+      sessionId: sidBob,
+      createdAt: tsNowMinus(3500),
+      updatedAt: tsNowMinus(3500),
+    })
+  );
+
+  // Mismatched participantUids rejected in group message
+  await assertFails(
+    groupRef(bobDb).collection("messages").doc("gmsg_bad_roster").set({
+      roomId: groupId,
+      roomType: "group",
+      senderUid: BOB_UID,
+      senderName: "Bob",
+      senderPicture: "",
+      senderRole: "student",
+      content: "Bad roster",
+      pinned: false,
+      reactions: {},
+      seenBy: [BOB_UID],
+      participantUids: [ALICE_UID, BOB_UID],
+      sessionId: sidBob,
+      createdAt: tsNowMinus(3400),
+      updatedAt: tsNowMinus(3400),
+    })
+  );
+
+  // Members can read messages, react, and update typing
+  await assertSucceeds(
+    groupRef(carolDb).collection("messages").where("participantUids", "array-contains", CAROL_UID).get()
+  );
+  await assertSucceeds(
+    groupRef(carolDb).collection("messages").doc("gmsg_1").collection("reactions").doc(CAROL_UID).set({
+      uid: CAROL_UID,
+      emojis: ["👍"],
+      sessionId: sidCarol,
+      updatedAt: tsNowMinus(3200),
+    })
+  );
+  await assertSucceeds(
+    groupRef(carolDb).collection("typing").doc(CAROL_UID).set({
+      uid: CAROL_UID,
+      name: "Carol",
+      active: true,
+      participantUids: [ALICE_UID, BOB_UID, CAROL_UID],
+      sessionId: sidCarol,
+      updatedAt: tsNowMinus(3100),
+    })
+  );
+
+  // Non-admin Bob CANNOT pin messages, rename group, or kick Carol
+  await assertFails(
+    groupRef(bobDb).collection("messages").doc("gmsg_1").update({
+      pinned: true,
+      sessionId: sidBob,
+      updatedAt: tsNowMinus(3000),
+    })
+  );
+  await assertFails(
+    groupRef(bobDb).update({
+      name: "Hijacked Name",
+      icon: "💥",
+      topic: "Nope",
+      sessionId: sidBob,
+      updatedAt: tsNowMinus(3000),
+    })
+  );
+  await assertFails(
+    groupRef(bobDb).update({
+      memberUids: [ALICE_UID, BOB_UID],
+      adminUids: [ALICE_UID],
+      sessionId: sidBob,
+      updatedAt: tsNowMinus(3000),
+    })
+  );
+
+  // Group admin Alice CAN pin Bob's message and update group name/topic
+  await assertSucceeds(
+    groupRef(aliceDb).collection("messages").doc("gmsg_1").update({
+      pinned: true,
+      sessionId: sidAlice,
+      updatedAt: tsNowMinus(2800),
+    })
+  );
+  await assertSucceeds(
+    groupRef(aliceDb).update({
+      name: "AP Physics Honor Lab",
+      icon: "🔬",
+      topic: "Updated lab schedule",
+      sessionId: sidAlice,
+      updatedAt: tsNowMinus(2700),
+    })
+  );
+
+  // Member Bob CAN voluntarily leave (removing ONLY himself)
+  await assertSucceeds(
+    groupRef(bobDb).update({
+      memberUids: [ALICE_UID, CAROL_UID],
+      adminUids: [ALICE_UID],
+      sessionId: sidBob,
+      updatedAt: tsNowMinus(2500),
+    })
+  );
+  await assertFails(groupRef(bobDb).get());
+
+  // Non-admin Carol CANNOT delete the group, but admin Alice CAN
+  await assertFails(groupRef(carolDb).delete());
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("notifications").doc("grp_gmsg_1").set({
+      uid: ALICE_UID,
+      category: "group",
+      title: "🔬 AP Physics Honor Lab",
+      body: "Bob: Meet in lab B2",
+      deepLinkType: "group",
+      deepLinkRoomId: groupId,
+      read: false,
+      createdAt: tsNowMinus(2400),
+      updatedAt: tsNowMinus(2400),
+    })
+  );
+  await assertSucceeds(groupRef(aliceDb).delete());
+});
+
+
 
 

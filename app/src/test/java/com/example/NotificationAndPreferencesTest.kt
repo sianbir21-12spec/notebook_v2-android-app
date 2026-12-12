@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.ListenableWorker
 import androidx.work.testing.TestListenableWorkerBuilder
+import com.example.data.model.LocalBookmark
 import com.example.data.model.NotificationCategory
 import com.example.data.preferences.NotificationPreferences
 import com.example.data.preferences.PreferencesRepository
@@ -45,12 +46,14 @@ class NotificationAndPreferencesTest {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         assertNotNull(manager.getNotificationChannel(NotificationHelper.channelIdFor(NotificationCategory.MESSAGE)))
         assertNotNull(manager.getNotificationChannel(NotificationHelper.channelIdFor(NotificationCategory.DM)))
+        assertNotNull(manager.getNotificationChannel(NotificationHelper.channelIdFor(NotificationCategory.GROUP)))
         assertNotNull(manager.getNotificationChannel(NotificationHelper.channelIdFor(NotificationCategory.BROADCAST)))
         assertNotNull(manager.getNotificationChannel(NotificationHelper.channelIdFor(NotificationCategory.ARCADE)))
         assertNotNull(manager.getNotificationChannel(NotificationHelper.channelIdFor(NotificationCategory.SECURITY)))
 
-        val customPrefs = NotificationPreferences(notifyArcade = false, notifyBroadcasts = true)
+        val customPrefs = NotificationPreferences(notifyArcade = false, notifyBroadcasts = true, notifyDirectMessages = false)
         assertFalse(NotificationHelper.shouldNotifyCategory(customPrefs, NotificationCategory.ARCADE))
+        assertFalse(NotificationHelper.shouldNotifyCategory(customPrefs, NotificationCategory.GROUP))
         assertTrue(NotificationHelper.shouldNotifyCategory(customPrefs, NotificationCategory.BROADCAST))
     }
 
@@ -146,5 +149,58 @@ class NotificationAndPreferencesTest {
         // After 31 seconds pass post-reboot, correct PIN succeeds cleanly
         val unlockedAfterClamp = repo.verifyAndRecordAttemptResult("4927", nowMs = 31_500L)
         assertTrue(unlockedAfterClamp.verified)
+    }
+
+    @Test
+    fun `local bookmarks are UID-scoped, support toggle and clear, and handle corrupt JSON safely`() = runBlocking {
+        val repo = PreferencesRepository(context)
+        repo.clearLocalBookmarks("user_alpha")
+        repo.clearLocalBookmarks("user_beta")
+
+        val b1 = LocalBookmark(
+            messageId = "m1",
+            roomId = "general",
+            roomType = "channel",
+            roomLabel = "#general",
+            senderName = "Alice",
+            excerpt = "Midterm study guide is posted",
+            hasImage = false,
+            messageTimestampMs = 1000L,
+            savedAtMs = 2000L
+        )
+        val b2 = LocalBookmark(
+            messageId = "m2",
+            roomId = "grp_123",
+            roomType = "group",
+            roomLabel = "🧪 Physics Lab",
+            senderName = "Bob",
+            excerpt = "Lab B2 at 3pm",
+            hasImage = true,
+            messageTimestampMs = 1500L,
+            savedAtMs = 2500L
+        )
+
+        assertTrue(repo.toggleLocalBookmark("user_alpha", b1))
+        assertTrue(repo.toggleLocalBookmark("user_alpha", b2))
+        val alphaList = repo.observeLocalBookmarks("user_alpha").first()
+        assertEquals(2, alphaList.size)
+        assertEquals(b2.key, alphaList.first().key)
+
+        // Different UID has isolated local bookmarks
+        assertTrue(repo.observeLocalBookmarks("user_beta").first().isEmpty())
+
+        // Toggling existing item removes it
+        assertFalse(repo.toggleLocalBookmark("user_alpha", b1))
+        assertEquals(1, repo.observeLocalBookmarks("user_alpha").first().size)
+
+        // Remove by key & clear all
+        repo.removeLocalBookmark("user_alpha", b2.key)
+        assertTrue(repo.observeLocalBookmarks("user_alpha").first().isEmpty())
+
+        // JSON decode fails safely on corrupt payload and enforces cap
+        assertTrue(PreferencesRepository.decodeBookmarksJson("{not-valid-json").isEmpty())
+        val many = (1..250).map { i -> b1.copy(messageId = "msg_$i", savedAtMs = i.toLong()) }
+        val encoded = PreferencesRepository.encodeBookmarksJson(many)
+        assertEquals(PreferencesRepository.MAX_LOCAL_BOOKMARKS, PreferencesRepository.decodeBookmarksJson(encoded).size)
     }
 }

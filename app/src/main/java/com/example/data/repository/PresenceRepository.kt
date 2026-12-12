@@ -122,9 +122,14 @@ class PresenceRepository(
             null
         }
         if (!optionsUrl.isNullOrBlank()) return optionsUrl
-        val resId = appContext.resources.getIdentifier("firebase_database_url", "string", appContext.packageName)
-        if (resId == 0) return null
-        return appContext.getString(resId).trim().takeIf { it.isNotBlank() }
+        for (resName in listOf("firebase_database_url", "campus_rtdb_url")) {
+            val resId = appContext.resources.getIdentifier(resName, "string", appContext.packageName)
+            if (resId != 0) {
+                val value = appContext.getString(resId).trim()
+                if (value.isNotBlank()) return value
+            }
+        }
+        return null
     }
 
     private fun rtdbInstance(): FirebaseDatabase {

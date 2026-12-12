@@ -140,10 +140,10 @@
       "type": "object",
       "properties": {
         "uid": { "type": "string" },
-        "category": { "type": "string", "enum": ["message", "dm", "broadcast", "arcade", "security"] },
+        "category": { "type": "string", "enum": ["message", "dm", "group", "broadcast", "arcade", "security"] },
         "title": { "type": "string" },
         "body": { "type": "string" },
-        "deepLinkType": { "type": "string", "enum": ["channel", "dm", "arcade", "broadcast", "security"] },
+        "deepLinkType": { "type": "string", "enum": ["channel", "dm", "group", "arcade", "broadcast", "security"] },
         "deepLinkRoomId": { "type": "string" },
         "read": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -198,7 +198,7 @@
       "type": "object",
       "properties": {
         "roomId": { "type": "string" },
-        "roomType": { "type": "string", "enum": ["channel", "dm"] },
+        "roomType": { "type": "string", "enum": ["channel", "dm", "group"] },
         "senderUid": { "type": "string" },
         "senderName": { "type": "string" },
         "senderPicture": { "type": "string" },
@@ -259,6 +259,26 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["participantUids", "lastMessagePreview", "lastSenderUid", "createdAt", "updatedAt"]
+    },
+    "GroupChat": {
+      "title": "GroupChat",
+      "description": "Private multi-person group chat metadata with bounded member/admin rosters.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "icon": { "type": "string" },
+        "topic": { "type": "string" },
+        "createdBy": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "adminUids": { "type": "array" },
+        "lastMessagePreview": { "type": "string" },
+        "lastSenderUid": { "type": "string" },
+        "lastMessageId": { "type": "string" },
+        "sessionId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "icon", "topic", "createdBy", "memberUids", "adminUids", "lastMessagePreview", "lastSenderUid", "createdAt", "updatedAt"]
     },
     "ArcadeScore": {
       "title": "ArcadeScore",
@@ -387,6 +407,22 @@
     "/dm_threads/{dmId}/typing/{userId}": {
       "schema": { "$ref": "#/entities/TypingStatus" },
       "description": "Participant-only typing indicators inside a DM thread."
+    },
+    "/group_chats/{groupId}": {
+      "schema": { "$ref": "#/entities/GroupChat" },
+      "description": "Private multi-person group chat metadata scoped to memberUids."
+    },
+    "/group_chats/{groupId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Private group chat messages scoped to participantUids."
+    },
+    "/group_chats/{groupId}/messages/{messageId}/reactions/{userId}": {
+      "schema": { "$ref": "#/entities/MessageReaction" },
+      "description": "Per-user emoji reactions on a private group chat message."
+    },
+    "/group_chats/{groupId}/typing/{userId}": {
+      "schema": { "$ref": "#/entities/TypingStatus" },
+      "description": "Member-only typing indicators inside a private group chat."
     },
     "/arcade_scores/{scoreId}": {
       "schema": { "$ref": "#/entities/ArcadeScore" },

@@ -22,6 +22,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
@@ -38,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -47,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.model.ActiveRoom
 import com.example.data.model.Channel
+import com.example.data.model.GroupChat
 import com.example.data.model.LastSeenRecord
 import com.example.data.model.PresenceRecord
 import com.example.data.model.PresenceState
@@ -70,9 +74,14 @@ fun ChatSidebar(
     activeRoom: ActiveRoom,
     channelUnreads: Map<String, Int>,
     dmUnreads: Map<String, Int>,
+    groupChats: List<GroupChat> = emptyList(),
+    groupUnreads: Map<String, Int> = emptyMap(),
     onSelectStudyGroupFilter: (String?) -> Unit,
     onSelectChannel: (String) -> Unit,
     onSelectDmPeer: (String) -> Unit,
+    onSelectGroup: (String) -> Unit = {},
+    onCreateGroupClick: () -> Unit = {},
+    onOpenBookmarks: () -> Unit = {},
     onOpenArcade: () -> Unit,
     onOpenAdmin: () -> Unit,
     onOpenProfile: () -> Unit,
@@ -195,6 +204,41 @@ fun ChatSidebar(
             }
         }
 
+        Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 2.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .clickable(onClick = onOpenBookmarks)
+                .testTag("sidebar_bookmarks_button")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.BookmarkBorder,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.secondary
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Saved Bookmarks",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    Text(
+                        text = "Device-local saved study notes",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
@@ -265,6 +309,103 @@ fun ChatSidebar(
                                     text = unread.coerceAtMost(99).toString(),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "STUDY GROUPS (${groupChats.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    IconButton(
+                        onClick = onCreateGroupClick,
+                        modifier = Modifier
+                            .size(28.dp)
+                            .testTag("sidebar_create_group_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Create Group Chat",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
+            if (groupChats.isEmpty()) {
+                item {
+                    Text(
+                        text = "No study groups yet. Tap + to start one!",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            } else {
+                items(groupChats, key = { it.id }) { grp ->
+                    val selected = activeRoom is ActiveRoom.GroupRoom && activeRoom.groupId == grp.id
+                    val unread = groupUnreads[grp.id] ?: 0
+                    Surface(
+                        color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                        else Color.Transparent,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onSelectGroup(grp.id) }
+                            .testTag("group_item_${grp.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = grp.icon.ifBlank { "👥" },
+                                fontSize = 16.sp,
+                                modifier = Modifier.width(24.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = grp.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) MaterialTheme.colorScheme.onSurface
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (grp.lastMessagePreview.isNotBlank()) {
+                                    Text(
+                                        text = grp.lastMessagePreview,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (unread > 0) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primary)
                                 )
                             }
                         }

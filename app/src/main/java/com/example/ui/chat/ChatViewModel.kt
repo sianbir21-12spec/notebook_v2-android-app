@@ -15,6 +15,8 @@ import com.example.data.model.ChatMessage
 import com.example.data.model.DeviceSession
 import com.example.data.model.DmThread
 import com.example.data.model.GlobalSearchResult
+import com.example.data.model.GroupChat
+import com.example.data.model.LocalBookmark
 import com.example.data.model.INACTIVE_IDLE_THRESHOLD_MS
 import com.example.data.model.LastSeenRecord
 import com.example.data.model.NotificationCategory
@@ -140,6 +142,7 @@ class ChatViewModel(
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
     private val _activeDmMessagesCache = MutableStateFlow<List<ChatMessage>>(emptyList())
+    private val _activeGroupMessagesCache = MutableStateFlow<List<ChatMessage>>(emptyList())
 
     private val launchTimeMs = System.currentTimeMillis()
     private val knownMessageIds = mutableSetOf<String>()
@@ -152,6 +155,7 @@ class ChatViewModel(
     private var lastPublishedDeviceState: PresenceState? = null
     private var lastLeasePublishedAtMs: Long = 0L
     private var rtdbTrackingActive: Boolean = false
+    private var rtdbTrackingSessionId: String? = null
     private var syncJob: Job? = null
     private var hasCompletedSync: Boolean = false
     private var signOutPrepared: Boolean = false
@@ -253,6 +257,20 @@ class ChatViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
 
+    val groupChats: StateFlow<List<GroupChat>> = campusAccessReady
+        .flatMapLatest { ready ->
+            if (!ready) flowOf(emptyList())
+            else chatRepo.observeGroupChats(currentUserId)
+                .catch { error ->
+                    unwrapFirestoreError(error, "groupChats")
+                    emit(emptyList())
+                }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
+
+    val localBookmarks: StateFlow<List<LocalBookmark>> = prefsRepo.observeLocalBookmarks(currentUserId)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
+
     val readStates: StateFlow<Map<String, ReadState>> = chatRepo.observeReadStates(currentUserId)
         .catch { error ->
             unwrapFirestoreError(error, "readStates")
@@ -320,6 +338,21 @@ class ChatViewModel(
                             emit(UiState.Error(msg))
                         }
                 }
+
+                is ActiveRoom.GroupRoom -> {
+                    chatRepo.observeGroupMessages(room.groupId)
+                        .map<List<ChatMessage>, UiState<List<ChatMessage>>> { msgs ->
+                            _activeGroupMessagesCache.value = msgs
+                            val filtered = if (cutoffMs > 0L) {
+                                msgs.filter { (it.createdAt?.toDate()?.time ?: 0L) > cutoffMs }
+                            } else msgs
+                            UiState.Success(filtered)
+                        }
+                        .catch { error ->
+                            val msg = unwrapFirestoreError(error, "groupMessages/${room.groupId}")
+                            emit(UiState.Error(msg))
+                        }
+                }
             }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
@@ -365,6 +398,9 @@ class ChatViewModel(
 
                     is ActiveRoom.DirectMessageRoom -> chatRepo.observeDmTyping(room.dmId)
                         .catch { emit(emptyList()) }
+
+                    is ActiveRoom.GroupRoom -> chatRepo.observeGroupTyping(room.groupId)
+                        .catch { emit(emptyList()) }
                 }
             }
         }
@@ -405,6 +441,24 @@ class ChatViewModel(
                 if (thread.lastSenderUid != currentUserId && updated > lastRead) 1 else 0
             }
             dmId to count
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyMap())
+
+    val groupUnreadCounts: StateFlow<Map<String, Int>> = combine(
+        groupChats,
+        readStates,
+        _activeRoom
+    ) { groups, reads, currentRoom ->
+        groups.associate { grp ->
+            val isOpen = currentRoom is ActiveRoom.GroupRoom && currentRoom.groupId == grp.id
+            val count = if (isOpen) {
+                0
+            } else {
+                val lastRead = reads[grp.id]?.lastReadAt?.toDate()?.time ?: 0L
+                val updated = grp.updatedAt?.toDate()?.time ?: 0L
+                if (grp.lastSenderUid != currentUserId && updated > lastRead && grp.lastMessageId.isNotBlank()) 1 else 0
+            }
+            grp.id to count
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyMap())
 
@@ -492,13 +546,21 @@ class ChatViewModel(
     private fun updateRtdbTracking(enabled: Boolean, sid: String) {
         if (sid.isBlank()) return
         if (enabled) {
-            if (rtdbTrackingActive || _sessionRevoked.value) return
+            if (_sessionRevoked.value) return
+            val prevSid = rtdbTrackingSessionId
+            if (rtdbTrackingActive && prevSid == sid) return
+            if (rtdbTrackingActive && prevSid != null && prevSid != sid) {
+                presenceRepo.stopRtdbConnectionTracking(currentUserId, prevSid)
+            }
             rtdbTrackingActive = true
+            rtdbTrackingSessionId = sid
             presenceRepo.startRtdbConnectionTracking(currentUserId, sid, presenceTracker.computeDeviceState())
         } else {
+            val activeSid = rtdbTrackingSessionId ?: sid
             if (!rtdbTrackingActive) return
             rtdbTrackingActive = false
-            presenceRepo.stopRtdbConnectionTracking(currentUserId, sid)
+            rtdbTrackingSessionId = null
+            presenceRepo.stopRtdbConnectionTracking(currentUserId, activeSid)
         }
     }
 
@@ -826,6 +888,10 @@ class ChatViewModel(
                     openDirectMessage(targetUid)
                 }
             }
+            "group" -> {
+                val grpId = roomId?.takeIf { it.isNotBlank() } ?: return
+                selectGroupChat(grpId)
+            }
             "arcade" -> _events.tryEmit(ChatUiEvent.OpenArcade)
             "security" -> _events.tryEmit(ChatUiEvent.OpenProfile)
         }
@@ -889,6 +955,18 @@ class ChatViewModel(
                     }
                 }
             }
+
+            is ActiveRoom.GroupRoom -> {
+                viewModelScope.launch {
+                    chatRepo.setGroupTypingStatus(room.groupId, currentUserId, me.name, isTyping, sid)
+                }
+                if (isTyping) {
+                    typingStopJob = viewModelScope.launch {
+                        delay(2800L)
+                        chatRepo.setGroupTypingStatus(room.groupId, currentUserId, me.name, false, sid)
+                    }
+                }
+            }
         }
     }
 
@@ -906,6 +984,9 @@ class ChatViewModel(
                 viewModelScope.launch {
                     chatRepo.setDmTypingStatus(room.dmId, participants, currentUserId, me.name, false, sid)
                 }
+            }
+            is ActiveRoom.GroupRoom -> viewModelScope.launch {
+                chatRepo.setGroupTypingStatus(room.groupId, currentUserId, me.name, false, sid)
             }
         }
     }
@@ -1054,6 +1135,9 @@ class ChatViewModel(
 
                 is ActiveRoom.DirectMessageRoom ->
                     chatRepo.sendDmMessage(room.peerUid, me, text, photo, reply, sid).map { }
+
+                is ActiveRoom.GroupRoom ->
+                    chatRepo.sendGroupMessage(room.groupId, me, text, photo, reply, sid)
             }
             if (res.isFailure) {
                 _events.tryEmit(
@@ -1065,33 +1149,251 @@ class ChatViewModel(
         }
     }
 
+    fun selectGroupChat(groupId: String) {
+        recordUserInteraction()
+        clearTypingImmediate()
+        _replyTarget.value = null
+        _editingMessage.value = null
+        _activeRoom.value = ActiveRoom.GroupRoom(groupId)
+        viewModelScope.launch {
+            chatRepo.markRoomRead(currentUserId, groupId)
+        }
+    }
+
+    fun createGroupChat(
+        name: String,
+        icon: String,
+        topic: String,
+        selectedMemberUids: List<String>,
+        onCreated: ((String) -> Unit)? = null
+    ) {
+        val me = currentUserProfile.value ?: return
+        val sid = _currentSessionId.value.ifBlank { null }
+        viewModelScope.launch {
+            val res = chatRepo.createGroupChat(name, icon, topic, selectedMemberUids, me, sid)
+            if (res.isSuccess) {
+                val group = res.getOrThrow()
+                selectGroupChat(group.id)
+                onCreated?.invoke(group.id)
+                _events.tryEmit(ChatUiEvent.ShowMessage("Group '${group.name}' created!"))
+            } else {
+                _events.tryEmit(
+                    ChatUiEvent.ShowMessage(
+                        res.exceptionOrNull()?.localizedMessage ?: "Failed to create group"
+                    )
+                )
+            }
+        }
+    }
+
+    fun updateGroupDetails(groupId: String, name: String, icon: String, topic: String) {
+        val sid = _currentSessionId.value.ifBlank { null }
+        viewModelScope.launch {
+            val res = chatRepo.updateGroupDetails(groupId, name, icon, topic, sid)
+            if (res.isFailure) {
+                _events.tryEmit(
+                    ChatUiEvent.ShowMessage(
+                        res.exceptionOrNull()?.localizedMessage ?: "Failed to update group"
+                    )
+                )
+            }
+        }
+    }
+
+    fun addGroupMembers(groupId: String, memberUids: List<String>) {
+        val sid = _currentSessionId.value.ifBlank { null }
+        viewModelScope.launch {
+            val res = chatRepo.addGroupMembers(groupId, memberUids, sid)
+            if (res.isFailure) {
+                _events.tryEmit(
+                    ChatUiEvent.ShowMessage(
+                        res.exceptionOrNull()?.localizedMessage ?: "Failed to add members"
+                    )
+                )
+            }
+        }
+    }
+
+    fun toggleGroupAdmin(groupId: String, targetUid: String, makeAdmin: Boolean) {
+        val sid = _currentSessionId.value.ifBlank { null }
+        viewModelScope.launch {
+            val res = chatRepo.toggleGroupAdmin(groupId, targetUid, makeAdmin, sid)
+            if (res.isFailure) {
+                _events.tryEmit(
+                    ChatUiEvent.ShowMessage(
+                        res.exceptionOrNull()?.localizedMessage ?: "Failed to update admin role"
+                    )
+                )
+            }
+        }
+    }
+
+    fun removeGroupMember(groupId: String, targetUid: String) {
+        val sid = _currentSessionId.value.ifBlank { null }
+        viewModelScope.launch {
+            val res = chatRepo.removeOrLeaveGroupMember(groupId, targetUid, sid)
+            if (res.isFailure) {
+                _events.tryEmit(
+                    ChatUiEvent.ShowMessage(
+                        res.exceptionOrNull()?.localizedMessage ?: "Failed to remove member"
+                    )
+                )
+            }
+        }
+    }
+
+    fun leaveGroupChat(groupId: String) {
+        val sid = _currentSessionId.value.ifBlank { null }
+        viewModelScope.launch {
+            val res = chatRepo.removeOrLeaveGroupMember(groupId, currentUserId, sid)
+            if (res.isSuccess) {
+                selectChannel("general")
+                _events.tryEmit(ChatUiEvent.ShowMessage("You left the group."))
+            } else {
+                _events.tryEmit(
+                    ChatUiEvent.ShowMessage(
+                        res.exceptionOrNull()?.localizedMessage ?: "Failed to leave group"
+                    )
+                )
+            }
+        }
+    }
+
+    fun deleteGroupChat(groupId: String) {
+        viewModelScope.launch {
+            val res = chatRepo.deleteGroupChat(groupId)
+            if (res.isSuccess) {
+                selectChannel("general")
+                _events.tryEmit(ChatUiEvent.ShowMessage("Group disbanded."))
+            } else {
+                _events.tryEmit(
+                    ChatUiEvent.ShowMessage(
+                        res.exceptionOrNull()?.localizedMessage ?: "Failed to disband group"
+                    )
+                )
+            }
+        }
+    }
+
+    fun toggleGroupPin(groupId: String, message: ChatMessage) {
+        val sid = _currentSessionId.value.ifBlank { null }
+        viewModelScope.launch {
+            val res = chatRepo.toggleGroupMessagePin(groupId, message.id, !message.pinned, sid)
+            if (res.isFailure) {
+                _events.tryEmit(
+                    ChatUiEvent.ShowMessage(
+                        res.exceptionOrNull()?.localizedMessage ?: "Failed to update pin"
+                    )
+                )
+            }
+        }
+    }
+
+    fun deleteGroupMessage(groupId: String, messageId: String) {
+        viewModelScope.launch {
+            val res = chatRepo.deleteOwnMessage("group", groupId, messageId)
+            if (res.isFailure) {
+                _events.tryEmit(
+                    ChatUiEvent.ShowMessage(
+                        res.exceptionOrNull()?.localizedMessage ?: "Failed to delete message"
+                    )
+                )
+            }
+        }
+    }
+
+    fun toggleLocalBookmark(message: ChatMessage) {
+        val room = _activeRoom.value
+        val label = when (room) {
+            is ActiveRoom.ChannelRoom -> "#${room.channelId}"
+            is ActiveRoom.DirectMessageRoom -> "DM"
+            is ActiveRoom.GroupRoom -> {
+                val grp = groupChats.value.firstOrNull { it.id == room.groupId }
+                grp?.name ?: "Group"
+            }
+        }
+        val peerUid = if (room is ActiveRoom.DirectMessageRoom) room.peerUid else null
+        val bookmark = LocalBookmark(
+            messageId = message.id,
+            roomId = room.roomId,
+            roomType = room.roomType,
+            roomLabel = label,
+            peerUid = peerUid,
+            senderName = message.senderName,
+            excerpt = message.content.ifBlank { "📷 Photo attachment" }.take(180),
+            hasImage = !message.image.isNullOrBlank(),
+            messageTimestampMs = message.createdAt?.toDate()?.time ?: System.currentTimeMillis()
+        )
+        viewModelScope.launch {
+            val added = prefsRepo.toggleLocalBookmark(currentUserId, bookmark)
+            val msg = if (added) "Message bookmarked on this device" else "Bookmark removed"
+            _events.tryEmit(ChatUiEvent.ShowMessage(msg))
+        }
+    }
+
+    fun removeLocalBookmark(key: String) {
+        viewModelScope.launch {
+            prefsRepo.removeLocalBookmark(currentUserId, key)
+        }
+    }
+
+    fun clearLocalBookmarks() {
+        viewModelScope.launch {
+            prefsRepo.clearLocalBookmarks(currentUserId)
+            _events.tryEmit(ChatUiEvent.ShowMessage("All local bookmarks cleared."))
+        }
+    }
+
+    fun jumpToBookmark(bookmark: LocalBookmark): String {
+        when (bookmark.roomType) {
+            "channel" -> selectChannel(bookmark.roomId)
+            "dm" -> {
+                val peer = bookmark.peerUid
+                if (!peer.isNullOrBlank()) openDirectMessage(peer)
+            }
+            "group" -> selectGroupChat(bookmark.roomId)
+        }
+        return bookmark.messageId
+    }
+
     fun updateSearchQuery(query: String) {
         _searchQuery.value = query
     }
 
+    private data class SearchRoomCache(
+        val threads: List<DmThread>,
+        val room: ActiveRoom,
+        val dmCache: List<ChatMessage>,
+        val groupCache: List<ChatMessage>
+    )
+
     val searchResults: StateFlow<List<GlobalSearchResult>> = combine(
-        _searchQuery,
-        channelsState,
-        classmatesState,
-        channelMessagesMap,
-        combine(dmThreads, _activeRoom, _activeDmMessagesCache) { threads, room, dmCache ->
-            Triple(threads, room, dmCache)
+        combine(_searchQuery, channelsState, classmatesState) { q, ch, mate ->
+            Triple(q, (ch as? UiState.Success)?.data.orEmpty(), (mate as? UiState.Success)?.data.orEmpty())
+        },
+        combine(channelMessagesMap, groupChats) { chMsgs, groups ->
+            chMsgs to groups
+        },
+        combine(dmThreads, _activeRoom, _activeDmMessagesCache, _activeGroupMessagesCache) { threads, room, dmCache, groupCache ->
+            SearchRoomCache(threads, room, dmCache, groupCache)
         }
-    ) { rawQuery, chState, mateState, chMsgs, dmTuple ->
+    ) { (rawQuery, channels, classmates), (chMsgs, groups), cache ->
         computeSearchResults(
             rawQuery = rawQuery,
-            channels = (chState as? UiState.Success)?.data.orEmpty(),
-            classmates = (mateState as? UiState.Success)?.data.orEmpty(),
+            channels = channels,
+            classmates = classmates,
             channelMessages = chMsgs,
-            threads = dmTuple.first,
-            activeRoom = dmTuple.second,
-            activeDmMessages = dmTuple.third
+            groups = groups,
+            threads = cache.threads,
+            activeRoom = cache.room,
+            activeDmMessages = cache.dmCache,
+            activeGroupMessages = cache.groupCache
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
 
     /**
      * Bounded search across loaded channel message windows (<=150 msgs/channel),
-     * active loaded DM window, DM thread previews, channels list, and classmates directory.
+     * active loaded DM window, group window, DM thread previews, channels list, groups list, and classmates directory.
      */
     fun searchLoadedScope(rawQuery: String): List<GlobalSearchResult> {
         return computeSearchResults(
@@ -1099,9 +1401,11 @@ class ChatViewModel(
             channels = (channelsState.value as? UiState.Success)?.data.orEmpty(),
             classmates = (classmatesState.value as? UiState.Success)?.data.orEmpty(),
             channelMessages = channelMessagesMap.value,
+            groups = groupChats.value,
             threads = dmThreads.value,
             activeRoom = _activeRoom.value,
-            activeDmMessages = _activeDmMessagesCache.value
+            activeDmMessages = _activeDmMessagesCache.value,
+            activeGroupMessages = _activeGroupMessagesCache.value
         )
     }
 
@@ -1110,9 +1414,11 @@ class ChatViewModel(
         channels: List<Channel>,
         classmates: List<UserProfile>,
         channelMessages: Map<String, List<ChatMessage>>,
+        groups: List<GroupChat>,
         threads: List<DmThread>,
         activeRoom: ActiveRoom,
-        activeDmMessages: List<ChatMessage>
+        activeDmMessages: List<ChatMessage>,
+        activeGroupMessages: List<ChatMessage>
     ): List<GlobalSearchResult> {
         val q = rawQuery.trim()
         if (q.length < 2) return emptyList()
@@ -1128,6 +1434,20 @@ class ChatViewModel(
                     subtitle = ch.topic.ifBlank { "Channel" },
                     roomId = ch.slug,
                     roomType = "channel"
+                )
+            )
+        }
+
+        groups.filter {
+            it.name.contains(q, ignoreCase = true) || it.topic.contains(q, ignoreCase = true)
+        }.forEach { g ->
+            results.add(
+                GlobalSearchResult(
+                    id = "grp_${g.id}",
+                    title = "${g.icon} ${g.name}",
+                    subtitle = g.topic.ifBlank { "Group Chat" },
+                    roomId = g.id,
+                    roomType = "group"
                 )
             )
         }
@@ -1186,6 +1506,24 @@ class ChatViewModel(
                         roomId = currentDm.dmId,
                         roomType = "dm",
                         peerUid = currentDm.peerUid,
+                        messageId = msg.id
+                    )
+                )
+            }
+        }
+
+        val currentGroup = activeRoom as? ActiveRoom.GroupRoom
+        if (currentGroup != null) {
+            activeGroupMessages.filter {
+                it.content.contains(q, ignoreCase = true) || it.senderName.contains(q, ignoreCase = true)
+            }.takeLast(15).reversed().forEach { msg ->
+                results.add(
+                    GlobalSearchResult(
+                        id = "gmsg_${currentGroup.groupId}_${msg.id}",
+                        title = "Group • ${msg.senderName}",
+                        subtitle = msg.content.take(110),
+                        roomId = currentGroup.groupId,
+                        roomType = "group",
                         messageId = msg.id
                     )
                 )

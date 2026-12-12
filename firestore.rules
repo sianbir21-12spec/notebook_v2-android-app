@@ -174,10 +174,10 @@ service cloud.firestore {
 
     function isValidNotificationItem(data, userId) {
       return data.uid == userId &&
-             data.category in ['message', 'dm', 'broadcast', 'arcade', 'security'] &&
+             data.category in ['message', 'dm', 'group', 'broadcast', 'arcade', 'security'] &&
              data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
              data.body is string && data.body.size() >= 1 && data.body.size() <= 300 &&
-             data.deepLinkType in ['channel', 'dm', 'arcade', 'broadcast', 'security'] &&
+             data.deepLinkType in ['channel', 'dm', 'group', 'arcade', 'broadcast', 'security'] &&
              data.deepLinkRoomId is string && data.deepLinkRoomId.size() <= 128 &&
              data.read is bool &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
@@ -211,7 +211,7 @@ service cloud.firestore {
              data.reactions is map && data.reactions.size() <= 20 &&
              data.seenBy is list && data.seenBy.size() <= 100 &&
              (data.seenBy.size() == 0 || data.seenBy[0] is string) &&
-             (!('participantUids' in data) || (data.participantUids is list && data.participantUids.size() <= 2 && (data.participantUids.size() == 0 || data.participantUids[0] is string))) &&
+             (!('participantUids' in data) || (data.participantUids is list && data.participantUids.size() <= 25 && (data.participantUids.size() == 0 || data.participantUids[0] is string))) &&
              (!('replyToId' in data) || (data.replyToId is string && data.replyToId.size() >= 1 && data.replyToId.size() <= 128)) &&
              (!('replyToSenderName' in data) || (data.replyToSenderName is string && data.replyToSenderName.size() <= 60)) &&
              (!('replyToPreview' in data) || (data.replyToPreview is string && data.replyToPreview.size() <= 140)) &&
@@ -227,6 +227,24 @@ service cloud.firestore {
              data.participantUids[0] is string &&
              data.participantUids[1] is string &&
              data.participantUids[0] != data.participantUids[1] &&
+             data.lastMessagePreview is string && data.lastMessagePreview.size() <= 120 &&
+             data.lastSenderUid is string && data.lastSenderUid.size() >= 1 && data.lastSenderUid.size() <= 128 &&
+             (!('lastMessageId' in data) || (data.lastMessageId is string && data.lastMessageId.size() <= 128)) &&
+             (!('sessionId' in data) || (data.sessionId is string && data.sessionId.size() >= 1 && data.sessionId.size() <= 128)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidGroupChat(data) {
+      return data.name is string && data.name.size() >= 2 && data.name.size() <= 50 &&
+             data.icon is string && data.icon.size() >= 1 && data.icon.size() <= 16 &&
+             data.topic is string && data.topic.size() <= 120 &&
+             data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+             data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 25 &&
+             data.memberUids[0] is string &&
+             data.adminUids is list && data.adminUids.size() >= 1 && data.adminUids.size() <= 25 &&
+             data.adminUids[0] is string &&
+             data.memberUids.hasAll(data.adminUids) &&
              data.lastMessagePreview is string && data.lastMessagePreview.size() <= 120 &&
              data.lastSenderUid is string && data.lastSenderUid.size() >= 1 && data.lastSenderUid.size() <= 128 &&
              (!('lastMessageId' in data) || (data.lastMessageId is string && data.lastMessageId.size() <= 128)) &&
@@ -839,6 +857,178 @@ service cloud.firestore {
                                  incoming().participantUids == get(/databases/$(database)/documents/dm_threads/$(dmId)).data.participantUids &&
                                  incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
         allow delete: if isSignedIn() && isValidId(dmId) && request.auth.uid == userId && userNotBanned();
+      }
+    }
+
+    // --- PRIVATE MULTI-PERSON GROUP CHATS, MESSAGES & TYPING ---
+    match /group_chats/{groupId} {
+      allow get: if isSignedIn() && isValidId(groupId) &&
+                    userNotBanned() &&
+                    (resource == null || request.auth.uid in existing().memberUids);
+      allow list: if isSignedIn() && userNotBanned() && request.auth.uid in existing().memberUids;
+
+      allow create: if isSignedIn() && isValidId(groupId) &&
+                       incoming().keys().hasAll(['name', 'icon', 'topic', 'createdBy', 'memberUids', 'adminUids', 'lastMessagePreview', 'lastSenderUid', 'sessionId', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['name', 'icon', 'topic', 'createdBy', 'memberUids', 'adminUids', 'lastMessagePreview', 'lastSenderUid', 'lastMessageId', 'sessionId', 'createdAt', 'updatedAt']) &&
+                       isValidGroupChat(incoming()) &&
+                       incoming().memberUids.size() >= 2 &&
+                       incoming().createdBy == request.auth.uid &&
+                       incoming().lastSenderUid == request.auth.uid &&
+                       request.auth.uid in incoming().memberUids &&
+                       request.auth.uid in incoming().adminUids &&
+                       hasActiveSession(request.auth.uid, incoming()) &&
+                       userNotBanned();
+
+      allow update: if isSignedIn() && isValidId(groupId) &&
+                       isValidGroupChat(incoming()) &&
+                       incoming().createdBy == existing().createdBy &&
+                       incoming().createdAt == existing().createdAt &&
+                       hasActiveSession(request.auth.uid, incoming()) &&
+                       userNotBanned() &&
+                       (
+                         // Member posting message updates preview & latest metadata
+                         (request.auth.uid in existing().memberUids &&
+                          incoming().memberUids == existing().memberUids &&
+                          incoming().adminUids == existing().adminUids &&
+                          incoming().name == existing().name &&
+                          incoming().icon == existing().icon &&
+                          incoming().topic == existing().topic &&
+                          incoming().lastSenderUid == request.auth.uid &&
+                          userNotMuted() &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['lastMessagePreview', 'lastSenderUid', 'lastMessageId', 'sessionId', 'updatedAt'])) ||
+                         // Group admin or staff edits name/icon/topic
+                         ((request.auth.uid in existing().adminUids || isStaff()) &&
+                          incoming().memberUids == existing().memberUids &&
+                          incoming().adminUids == existing().adminUids &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'icon', 'topic', 'sessionId', 'updatedAt'])) ||
+                         // Group admin or staff updates roster or co-admin roles
+                         ((request.auth.uid in existing().adminUids || isStaff()) &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'adminUids', 'sessionId', 'updatedAt'])) ||
+                         // Any member leaves group voluntarily (removes only self)
+                         (request.auth.uid in existing().memberUids &&
+                          !(request.auth.uid in incoming().memberUids) &&
+                          !(request.auth.uid in incoming().adminUids) &&
+                          existing().memberUids.hasAll(incoming().memberUids) &&
+                          incoming().memberUids.size() == existing().memberUids.size() - 1 &&
+                          incoming().memberUids.hasAll(incoming().adminUids) &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'adminUids', 'sessionId', 'updatedAt']))
+                       );
+
+      allow delete: if isSignedIn() && isValidId(groupId) &&
+                       userNotBanned() &&
+                       ((existing().memberUids.size() == 1 && request.auth.uid in existing().memberUids) ||
+                        request.auth.uid in existing().adminUids ||
+                        isStaff());
+
+      match /messages/{messageId} {
+        allow get, list: if isSignedIn() && userNotBanned() && request.auth.uid in existing().participantUids;
+
+        allow create: if isSignedIn() && isValidId(groupId) && isValidId(messageId) &&
+                         incoming().keys().hasAll(['roomId', 'roomType', 'senderUid', 'senderName', 'senderPicture', 'senderRole', 'content', 'pinned', 'reactions', 'seenBy', 'participantUids', 'sessionId', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['roomId', 'roomType', 'senderUid', 'senderName', 'senderPicture', 'senderRole', 'content', 'image', 'pinned', 'reactions', 'seenBy', 'participantUids', 'replyToId', 'replyToSenderName', 'replyToPreview', 'sessionId', 'editedAt', 'createdAt', 'updatedAt']) &&
+                         isValidMessage(incoming(), groupId, 'group') &&
+                         incoming().senderUid == request.auth.uid &&
+                         exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+                         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.name == incoming().senderName &&
+                         (incoming().senderPicture == '' ||
+                          (incoming().senderPicture.size() <= 512 &&
+                           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.picture == incoming().senderPicture)) &&
+                         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == incoming().senderRole &&
+                         incoming().pinned == false &&
+                         incoming().participantUids is list &&
+                         incoming().participantUids.size() >= 1 && incoming().participantUids.size() <= 25 &&
+                         request.auth.uid in incoming().participantUids &&
+                         hasActiveSession(request.auth.uid, incoming()) &&
+                         userNotBanned() &&
+                         userNotMuted() &&
+                         exists(/databases/$(database)/documents/group_chats/$(groupId)) &&
+                         request.auth.uid in get(/databases/$(database)/documents/group_chats/$(groupId)).data.memberUids &&
+                         incoming().participantUids == get(/databases/$(database)/documents/group_chats/$(groupId)).data.memberUids;
+
+        allow update: if isSignedIn() && isValidId(groupId) && isValidId(messageId) &&
+                         isValidMessage(incoming(), groupId, 'group') &&
+                         request.auth.uid in existing().participantUids &&
+                         incoming().participantUids == existing().participantUids &&
+                         incoming().roomId == existing().roomId &&
+                         incoming().roomType == existing().roomType &&
+                         incoming().senderUid == existing().senderUid &&
+                         incoming().createdAt == existing().createdAt &&
+                         hasActiveSession(request.auth.uid, incoming()) &&
+                         userNotBanned() &&
+                         (
+                           (existing().senderUid == request.auth.uid &&
+                            userNotMuted() &&
+                            'editedAt' in incoming() &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'editedAt', 'sessionId', 'updatedAt'])) ||
+                           (incoming().diff(existing()).affectedKeys().hasOnly(['seenBy', 'sessionId', 'updatedAt']) &&
+                            incoming().seenBy.hasAll(existing().seenBy) &&
+                            request.auth.uid in incoming().seenBy &&
+                            incoming().seenBy.size() <= existing().seenBy.size() + 1) ||
+                           ((isStaff() || (exists(/databases/$(database)/documents/group_chats/$(groupId)) &&
+                                           request.auth.uid in get(/databases/$(database)/documents/group_chats/$(groupId)).data.adminUids)) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['pinned', 'sessionId', 'updatedAt']))
+                         );
+
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(messageId) &&
+                         userNotBanned() &&
+                         (existing().senderUid == request.auth.uid ||
+                          isStaff() ||
+                          (exists(/databases/$(database)/documents/group_chats/$(groupId)) &&
+                           request.auth.uid in get(/databases/$(database)/documents/group_chats/$(groupId)).data.adminUids));
+
+        match /reactions/{userId} {
+          allow get, list: if isSignedIn() && isValidId(groupId) && isValidId(messageId) &&
+                              userNotBanned() &&
+                              exists(/databases/$(database)/documents/group_chats/$(groupId)) &&
+                              request.auth.uid in get(/databases/$(database)/documents/group_chats/$(groupId)).data.memberUids;
+
+          allow create, update: if isSignedIn() && isValidId(groupId) && isValidId(messageId) && isValidId(userId) &&
+                                   request.auth.uid == userId &&
+                                   userNotBanned() &&
+                                   hasActiveSession(userId, incoming()) &&
+                                   exists(/databases/$(database)/documents/group_chats/$(groupId)) &&
+                                   request.auth.uid in get(/databases/$(database)/documents/group_chats/$(groupId)).data.memberUids &&
+                                   exists(/databases/$(database)/documents/group_chats/$(groupId)/messages/$(messageId)) &&
+                                   incoming().keys().hasAll(['uid', 'emojis', 'sessionId', 'updatedAt']) &&
+                                   incoming().keys().hasOnly(['uid', 'emojis', 'sessionId', 'updatedAt']) &&
+                                   incoming().uid == userId &&
+                                   incoming().emojis is list &&
+                                   incoming().emojis.size() >= 1 &&
+                                   incoming().emojis.size() <= 20 &&
+                                   incoming().emojis[0] is string &&
+                                   incoming().emojis[0].size() >= 1 &&
+                                   incoming().emojis[0].size() <= 16 &&
+                                   incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+
+          allow delete: if isSignedIn() && isValidId(groupId) && isValidId(messageId) && isValidId(userId) &&
+                           userNotBanned() &&
+                           exists(/databases/$(database)/documents/group_chats/$(groupId)) &&
+                           request.auth.uid in get(/databases/$(database)/documents/group_chats/$(groupId)).data.memberUids &&
+                           (request.auth.uid == userId || isStaff());
+        }
+      }
+
+      match /typing/{userId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(userId) &&
+                      userNotBanned() &&
+                      (request.auth.uid == userId || (resource != null && request.auth.uid in existing().participantUids));
+        allow list: if isSignedIn() && userNotBanned() && request.auth.uid in existing().participantUids;
+        allow create, update: if isSignedIn() && isValidId(groupId) && isValidId(userId) &&
+                                 request.auth.uid == userId &&
+                                 userNotBanned() &&
+                                 incoming().keys().hasAll(['uid', 'name', 'active', 'participantUids', 'sessionId', 'updatedAt']) &&
+                                 incoming().keys().hasOnly(['uid', 'name', 'active', 'participantUids', 'sessionId', 'updatedAt']) &&
+                                 incoming().uid == userId &&
+                                 incoming().name is string && incoming().name.size() >= 1 && incoming().name.size() <= 60 &&
+                                 incoming().active is bool &&
+                                 incoming().participantUids is list &&
+                                 incoming().participantUids.size() >= 1 && incoming().participantUids.size() <= 25 &&
+                                 request.auth.uid in incoming().participantUids &&
+                                 hasActiveSession(userId, incoming()) &&
+                                 exists(/databases/$(database)/documents/group_chats/$(groupId)) &&
+                                 incoming().participantUids == get(/databases/$(database)/documents/group_chats/$(groupId)).data.memberUids &&
+                                 incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+        allow delete: if isSignedIn() && isValidId(groupId) && request.auth.uid == userId && userNotBanned();
       }
     }
 

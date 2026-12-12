@@ -5,8 +5,11 @@
     <string name="sign_in_with_google">Sign in with Google</string>
     <string name="auth_subtitle">Connect with classmates in real-time school channels, share study snaps, and play classic Campus Arcade games.</string>
     <string name="channels_header">Channels</string>
+    <string name="private_groups_header">Private Groups</string>
     <string name="direct_messages_header">Direct Messages</string>
     <string name="classmates_header">Classmates</string>
+    <string name="saved_bookmarks_title">Saved Bookmarks</string>
+    <string name="new_group_button">New</string>
     <string name="campus_arcade_title">Campus Arcade</string>
     <string name="admin_console_title">Campus Moderation</string>
     <string name="settings_title">Appearance, Alerts &amp; Security</string>
@@ -16,10 +19,13 @@
     <string name="banned_notice">Your account is suspended from CampusConnect.</string>
     <string name="message_placeholder">Message #%1$s or type / for commands…</string>
     <string name="dm_placeholder">Direct message %1$s…</string>
+    <string name="group_placeholder">Message %1$s…</string>
     <string name="send_content_desc">Send message</string>
     <string name="camera_content_desc">Take a photo with camera</string>
     <string name="photo_picker_content_desc">Choose photo from gallery</string>
     <string name="emoji_content_desc">Open emoji picker</string>
+    <string name="bookmarks_content_desc">Open saved bookmarks</string>
+    <string name="group_info_content_desc">Group details and members</string>
     <string name="arcade_content_desc">Open Campus Arcade</string>
     <string name="admin_content_desc">Open Campus Moderation Console</string>
     <string name="settings_content_desc">Open theme, security, and notification settings</string>

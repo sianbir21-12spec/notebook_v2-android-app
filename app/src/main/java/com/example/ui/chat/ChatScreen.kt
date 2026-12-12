@@ -38,11 +38,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddReaction
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.BookmarkRemove
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EmojiEmotions
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Notifications
@@ -105,6 +109,7 @@ import com.example.data.model.ActiveRoom
 import com.example.data.model.BroadcastAnnouncement
 import com.example.data.model.BroadcastPriority
 import com.example.data.model.Channel
+import com.example.data.model.GroupChat
 import com.example.data.model.ChatMessage
 import com.example.data.model.PresenceState
 import com.example.data.model.ResolvedPresence
@@ -163,6 +168,9 @@ fun ChatScreen(
     val messagesState by viewModel.activeMessagesState.collectAsStateWithLifecycle()
     val channelUnreads by viewModel.channelUnreadCounts.collectAsStateWithLifecycle()
     val dmUnreads by viewModel.dmUnreadCounts.collectAsStateWithLifecycle()
+    val groupChats by viewModel.groupChats.collectAsStateWithLifecycle()
+    val groupUnreads by viewModel.groupUnreadCounts.collectAsStateWithLifecycle()
+    val localBookmarks by viewModel.localBookmarks.collectAsStateWithLifecycle()
     val typingUsers by viewModel.typingUsers.collectAsStateWithLifecycle()
     val composerText by viewModel.composerText.collectAsStateWithLifecycle()
     val stagedPhoto by viewModel.stagedPhotoDataUri.collectAsStateWithLifecycle()
@@ -184,6 +192,9 @@ fun ChatScreen(
     var showEmojiPicker by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
     var showNotificationsDialog by remember { mutableStateOf(false) }
+    var showCreateGroupDialog by remember { mutableStateOf(false) }
+    var showGroupInfoDialog by remember { mutableStateOf(false) }
+    var showBookmarksDialog by remember { mutableStateOf(false) }
     var lightboxImage by remember { mutableStateOf<String?>(null) }
     var actionTargetMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
@@ -191,6 +202,26 @@ fun ChatScreen(
 
     val channels = (channelsState as? UiState.Success)?.data ?: emptyList()
     val classmates = (classmatesState as? UiState.Success)?.data ?: emptyList()
+    val currentRoom = activeRoom
+
+    val activeChannel: Channel? = when (currentRoom) {
+        is ActiveRoom.ChannelRoom ->
+            channels.firstOrNull { it.slug == currentRoom.channelId }
+        else -> null
+    }
+    val activeGroup: GroupChat? = when (currentRoom) {
+        is ActiveRoom.GroupRoom ->
+            groupChats.firstOrNull { it.id == currentRoom.groupId }
+        else -> null
+    }
+    val dmPeer: UserProfile? = when (currentRoom) {
+        is ActiveRoom.DirectMessageRoom ->
+            classmates.firstOrNull { it.uid == currentRoom.peerUid }
+        else -> null
+    }
+    val dmPeerPresence: ResolvedPresence? = dmPeer?.let { peer ->
+        resolveEffectivePresence(presenceMap[peer.uid], lastSeenMap[peer.uid], peer)
+    }
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { ev ->
@@ -269,6 +300,8 @@ fun ChatScreen(
                 activeRoom = activeRoom,
                 channelUnreads = channelUnreads,
                 dmUnreads = dmUnreads,
+                groupChats = groupChats,
+                groupUnreads = groupUnreads,
                 onSelectStudyGroupFilter = viewModel::setStudyGroupFilter,
                 onSelectChannel = { slug ->
                     viewModel.selectChannel(slug)
@@ -276,6 +309,18 @@ fun ChatScreen(
                 },
                 onSelectDmPeer = { peerUid ->
                     viewModel.openDirectMessage(peerUid)
+                    if (!isExpanded) scope.launch { drawerState.close() }
+                },
+                onSelectGroup = { grpId ->
+                    viewModel.selectGroupChat(grpId)
+                    if (!isExpanded) scope.launch { drawerState.close() }
+                },
+                onCreateGroupClick = {
+                    showCreateGroupDialog = true
+                    if (!isExpanded) scope.launch { drawerState.close() }
+                },
+                onOpenBookmarks = {
+                    showBookmarksDialog = true
                     if (!isExpanded) scope.launch { drawerState.close() }
                 },
                 onOpenArcade = {
@@ -298,22 +343,6 @@ fun ChatScreen(
         }
 
         val mainChatPane: @Composable () -> Unit = {
-            val activeChannel: Channel? = when (activeRoom) {
-                is ActiveRoom.ChannelRoom ->
-                    channels.firstOrNull { it.slug == (activeRoom as ActiveRoom.ChannelRoom).channelId }
-
-                is ActiveRoom.DirectMessageRoom -> null
-            }
-            val dmPeer: UserProfile? = when (activeRoom) {
-                is ActiveRoom.DirectMessageRoom ->
-                    classmates.firstOrNull { it.uid == (activeRoom as ActiveRoom.DirectMessageRoom).peerUid }
-
-                is ActiveRoom.ChannelRoom -> null
-            }
-            val dmPeerPresence: ResolvedPresence? = dmPeer?.let { peer ->
-                resolveEffectivePresence(presenceMap[peer.uid], lastSeenMap[peer.uid], peer)
-            }
-
             Scaffold(
                 containerColor = MaterialTheme.colorScheme.background,
                 snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -321,6 +350,7 @@ fun ChatScreen(
                     ChatTopBar(
                         showMenuButton = !isExpanded,
                         activeChannel = activeChannel,
+                        activeGroup = activeGroup,
                         dmPeer = dmPeer,
                         dmPeerPresence = dmPeerPresence,
                         currentUser = currentUser,
@@ -328,6 +358,8 @@ fun ChatScreen(
                         onOpenDrawer = { scope.launch { drawerState.open() } },
                         onOpenSearch = { showSearchDialog = true },
                         onOpenNotifications = { showNotificationsDialog = true },
+                        onOpenGroupInfo = { showGroupInfoDialog = true },
+                        onOpenBookmarks = { showBookmarksDialog = true },
                         onOpenArcade = onOpenArcade,
                         onOpenAdmin = onOpenAdmin,
                         onOpenSettings = onOpenSettings
@@ -631,6 +663,23 @@ fun ChatScreen(
                         Text("Reply")
                     }
 
+                    val isBookmarked = localBookmarks.any { it.messageId == selectedMsg.id }
+                    TextButton(
+                        onClick = {
+                            viewModel.toggleLocalBookmark(selectedMsg)
+                            actionTargetMessage = null
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("action_bookmark_button")
+                    ) {
+                        Icon(
+                            if (isBookmarked) Icons.Rounded.BookmarkRemove else Icons.Rounded.BookmarkBorder,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(if (isBookmarked) "Remove Bookmark" else "Bookmark Message")
+                    }
+
                     if (isOwn && selectedMsg.content.isNotBlank()) {
                         TextButton(
                             onClick = {
@@ -645,10 +694,10 @@ fun ChatScreen(
                         }
                     }
 
-                    if (isStaff && activeRoom is ActiveRoom.ChannelRoom) {
+                    if (isStaff && currentRoom is ActiveRoom.ChannelRoom) {
                         TextButton(
                             onClick = {
-                                viewModel.adminTogglePin(activeRoom.roomId, selectedMsg)
+                                viewModel.adminTogglePin(currentRoom.roomId, selectedMsg)
                                 actionTargetMessage = null
                             },
                             modifier = Modifier.fillMaxWidth()
@@ -659,17 +708,34 @@ fun ChatScreen(
                         }
                     }
 
-                    if (isOwn || (isStaff && activeRoom is ActiveRoom.ChannelRoom)) {
+                    val isGroupAdmin = activeGroup?.adminUids?.contains(currentUser?.uid) == true
+                    if (isGroupAdmin && currentRoom is ActiveRoom.GroupRoom) {
+                        TextButton(
+                            onClick = {
+                                viewModel.toggleGroupPin(currentRoom.groupId, selectedMsg)
+                                actionTargetMessage = null
+                            },
+                            modifier = Modifier.fillMaxWidth().testTag("action_pin_group_button")
+                        ) {
+                            Icon(Icons.Rounded.PushPin, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(if (selectedMsg.pinned) "Unpin from Group" else "Pin to Group")
+                        }
+                    }
+
+                    if (isOwn || (isStaff && currentRoom is ActiveRoom.ChannelRoom) || (isGroupAdmin && currentRoom is ActiveRoom.GroupRoom)) {
                         TextButton(
                             onClick = {
                                 if (isOwn) {
                                     viewModel.deleteOwnMessage(selectedMsg)
-                                } else if (activeRoom is ActiveRoom.ChannelRoom) {
-                                    viewModel.adminDeleteMessage(activeRoom.roomId, selectedMsg.id)
+                                } else if (currentRoom is ActiveRoom.ChannelRoom) {
+                                    viewModel.adminDeleteMessage(currentRoom.roomId, selectedMsg.id)
+                                } else if (currentRoom is ActiveRoom.GroupRoom) {
+                                    viewModel.deleteGroupMessage(currentRoom.groupId, selectedMsg.id)
                                 }
                                 actionTargetMessage = null
                             },
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth().testTag("action_delete_button")
                         ) {
                             Icon(
                                 Icons.Rounded.Delete,
@@ -694,6 +760,8 @@ fun ChatScreen(
             onSelectResult = { res ->
                 if (res.roomType == "dm" && !res.peerUid.isNullOrBlank()) {
                     viewModel.openDirectMessage(res.peerUid)
+                } else if (res.roomType == "group") {
+                    viewModel.selectGroupChat(res.roomId)
                 } else {
                     viewModel.selectChannel(res.roomId)
                 }
@@ -716,6 +784,68 @@ fun ChatScreen(
             onClearAll = viewModel::clearNotifications,
             onNavigateDeepLink = viewModel::handleDeepLink,
             onDismiss = { showNotificationsDialog = false }
+        )
+    }
+
+    if (showCreateGroupDialog) {
+        CreateGroupDialog(
+            currentUser = currentUser,
+            classmates = classmates,
+            onDismiss = { showCreateGroupDialog = false },
+            onCreateGroup = { name, icon, topic, uids ->
+                viewModel.createGroupChat(name, icon, topic, uids)
+                showCreateGroupDialog = false
+            }
+        )
+    }
+
+    val grp = activeGroup
+    if (showGroupInfoDialog && grp != null) {
+        GroupInfoDialog(
+            group = grp,
+            currentUser = currentUser,
+            classmates = classmates,
+            presenceMap = presenceMap,
+            lastSeenMap = lastSeenMap,
+            onUpdateDetails = { name, icon, topic ->
+                viewModel.updateGroupDetails(grp.id, name, icon, topic)
+            },
+            onAddMembers = { uids ->
+                viewModel.addGroupMembers(grp.id, uids)
+            },
+            onToggleAdmin = { uid, makeAdmin ->
+                viewModel.toggleGroupAdmin(grp.id, uid, makeAdmin)
+            },
+            onRemoveMember = { uid ->
+                viewModel.removeGroupMember(grp.id, uid)
+            },
+            onLeaveGroup = {
+                showGroupInfoDialog = false
+                viewModel.leaveGroupChat(grp.id)
+            },
+            onDisbandGroup = {
+                showGroupInfoDialog = false
+                viewModel.deleteGroupChat(grp.id)
+            },
+            onDismiss = { showGroupInfoDialog = false }
+        )
+    }
+
+    if (showBookmarksDialog) {
+        LocalBookmarksDialog(
+            bookmarks = localBookmarks,
+            onOpenBookmark = { bookmark ->
+                val targetMsgId = viewModel.jumpToBookmark(bookmark)
+                scrollToMessageId = targetMsgId
+                showBookmarksDialog = false
+            },
+            onRemoveBookmark = { key ->
+                viewModel.removeLocalBookmark(key)
+            },
+            onClearAll = {
+                viewModel.clearLocalBookmarks()
+            },
+            onDismiss = { showBookmarksDialog = false }
         )
     }
 
@@ -756,6 +886,7 @@ fun ChatScreen(
 private fun ChatTopBar(
     showMenuButton: Boolean,
     activeChannel: Channel?,
+    activeGroup: GroupChat? = null,
     dmPeer: UserProfile?,
     dmPeerPresence: ResolvedPresence?,
     currentUser: UserProfile?,
@@ -763,6 +894,8 @@ private fun ChatTopBar(
     onOpenDrawer: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenNotifications: () -> Unit,
+    onOpenGroupInfo: (() -> Unit)? = null,
+    onOpenBookmarks: () -> Unit = {},
     onOpenArcade: () -> Unit,
     onOpenAdmin: () -> Unit,
     onOpenSettings: () -> Unit
@@ -802,6 +935,7 @@ private fun ChatTopBar(
                         Text(
                             text = when {
                                 activeChannel != null -> "${activeChannel.icon} ${activeChannel.name}"
+                                activeGroup != null -> "${activeGroup.icon} ${activeGroup.name}"
                                 dmPeer != null -> "💬 ${dmPeer.name}"
                                 else -> "CampusConnect"
                             },
@@ -824,6 +958,7 @@ private fun ChatTopBar(
                     Text(
                         text = when {
                             activeChannel != null -> activeChannel.topic
+                            activeGroup != null -> if (activeGroup.topic.isNotBlank()) activeGroup.topic else "${activeGroup.memberUids.size} members"
                             dmPeer != null && dmPeerPresence != null -> formatPresenceSubtitle(dmPeerPresence)
                             dmPeer != null -> "Direct Message"
                             else -> ""
@@ -843,6 +978,29 @@ private fun ChatTopBar(
                         imageVector = Icons.Rounded.Search,
                         contentDescription = "Search rooms and messages"
                     )
+                }
+
+                IconButton(
+                    onClick = onOpenBookmarks,
+                    modifier = Modifier.testTag("topbar_bookmarks_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.BookmarkBorder,
+                        contentDescription = "Saved Bookmarks"
+                    )
+                }
+
+                if (activeGroup != null && onOpenGroupInfo != null) {
+                    IconButton(
+                        onClick = onOpenGroupInfo,
+                        modifier = Modifier.testTag("topbar_group_info_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Info,
+                            contentDescription = "Group Info",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
 
                 IconButton(

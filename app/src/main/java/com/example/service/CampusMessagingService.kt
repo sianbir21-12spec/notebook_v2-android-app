@@ -55,6 +55,7 @@ class CampusMessagingService : FirebaseMessagingService() {
         val body = data["body"] ?: message.notification?.body ?: "New campus activity"
         val deepLinkType = data["deepLinkType"] ?: when (category) {
             NotificationCategory.DM -> "dm"
+            NotificationCategory.GROUP -> "group"
             NotificationCategory.ARCADE -> "arcade"
             NotificationCategory.BROADCAST -> "broadcast"
             NotificationCategory.SECURITY -> "security"
@@ -93,10 +94,10 @@ class CampusMessagingService : FirebaseMessagingService() {
                 val db = FirebaseFirestore.getInstance(dbId)
                 val rawMessageId = data["messageId"]?.takeIf { it.isNotBlank() }
                 val rawNotifId = data["notificationId"]?.takeIf { it.isNotBlank() }
-                    ?: if (deepLinkType == "dm" && rawMessageId != null) {
-                        "dm_$rawMessageId"
-                    } else {
-                        "fcm_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+                    ?: when {
+                        deepLinkType == "dm" && rawMessageId != null -> "dm_$rawMessageId"
+                        deepLinkType == "group" && rawMessageId != null -> "grp_$rawMessageId"
+                        else -> "fcm_${UUID.randomUUID().toString().replace("-", "").take(20)}"
                     }
                 val notifId = rawNotifId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(128)
                 val notifRef = db.collection("users").document(uid).collection("notifications").document(notifId)

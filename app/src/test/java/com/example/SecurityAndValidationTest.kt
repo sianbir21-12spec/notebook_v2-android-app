@@ -1,6 +1,9 @@
 package com.example
 
 import com.example.data.model.ArcadeValidation
+import com.example.data.model.GroupValidation
+import com.example.data.model.LocalBookmark
+import com.example.data.model.MAX_GROUP_MEMBERS
 import com.example.data.model.buildDmRoomId
 import com.example.data.repository.PhoneAuthValidation
 import org.junit.Assert.assertEquals
@@ -217,5 +220,31 @@ class SecurityAndValidationTest {
         assertTrue(PhoneAuthValidation.isValidForCountry("+91", "9876543210"))
         assertFalse(PhoneAuthValidation.isValidForCountry("+91", "987654321012"))
         assertFalse(PhoneAuthValidation.isValidForCountry("+1", "55512"))
+    }
+
+    @Test
+    fun `private group validation enforces name, topic, and member bounds`() {
+        assertEquals(null, GroupValidation.validateName("AP Chem Study"))
+        assertTrue(GroupValidation.validateName("A") != null)
+        assertTrue(GroupValidation.validateName("x".repeat(51)) != null)
+
+        assertEquals(null, GroupValidation.validateTopic(""))
+        assertEquals(null, GroupValidation.validateTopic("Lab prep"))
+        assertTrue(GroupValidation.validateTopic("t".repeat(121)) != null)
+
+        assertTrue(GroupValidation.validateMembers(listOf("u1")) != null)
+        assertEquals(null, GroupValidation.validateMembers(listOf("u1", "u2")))
+        assertEquals(null, GroupValidation.validateMembers((1..MAX_GROUP_MEMBERS).map { "u$it" }))
+        assertTrue(GroupValidation.validateMembers((1..(MAX_GROUP_MEMBERS + 1)).map { "u$it" }) != null)
+
+        val bm = LocalBookmark(
+            messageId = "msg42",
+            roomId = "grp_1",
+            roomType = "group",
+            roomLabel = "Study",
+            senderName = "Alice",
+            excerpt = "Check notes"
+        )
+        assertEquals("group_grp_1_msg42", bm.key)
     }
 }

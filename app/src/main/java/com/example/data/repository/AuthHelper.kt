@@ -63,13 +63,6 @@ object PhoneAuthValidation {
 
     private val TRUNK_ZERO_COUNTRIES = setOf("33", "44", "49", "61", "81", "91")
 
-    fun maxNationalDigits(countryCode: String): Int {
-        val ccDigits = countryCode.filter { it.isDigit() }
-        if (ccDigits.isEmpty()) return 15
-        COUNTRY_NATIONAL_LENGTHS[ccDigits]?.let { return it.last }
-        return (15 - ccDigits.length).coerceIn(1, 14)
-    }
-
     fun splitPastedE164(rawInput: String, knownCodes: List<String>): Pair<String, String>? {
         val trimmed = rawInput.trim()
         if (!trimmed.startsWith("+")) return null

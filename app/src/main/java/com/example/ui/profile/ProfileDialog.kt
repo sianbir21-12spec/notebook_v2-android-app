@@ -25,7 +25,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Devices
-import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.AlertDialog
@@ -67,8 +66,6 @@ import com.example.data.model.UserPrivateInfo
 import com.example.data.model.UserProfile
 import com.example.data.repository.PhoneCredentialOutcome
 import com.example.data.repository.unlinkPhoneCredential
-import com.example.ui.auth.PhoneOtpDialog
-import com.example.ui.auth.PhoneOtpMode
 import com.example.ui.components.CampusAvatar
 import com.example.ui.components.CampusImage
 import com.example.ui.components.RoleBadge
@@ -139,8 +136,6 @@ fun ProfileDialog(
     var uploadError by remember { mutableStateOf<String?>(null) }
     var phoneActionError by remember { mutableStateOf<String?>(null) }
     var isUnlinkingPhone by remember { mutableStateOf(false) }
-    var showLinkPhoneDialog by remember { mutableStateOf(false) }
-    var linkPhoneMode by remember { mutableStateOf(PhoneOtpMode.LINK_EXISTING_ACCOUNT) }
     var showUnlinkPhoneConfirm by remember { mutableStateOf(false) }
     var showRevokeAllConfirm by remember { mutableStateOf(false) }
 
@@ -361,7 +356,7 @@ fun ProfileDialog(
                 HorizontalDivider(color = palette.borderSubtle)
                 Spacer(modifier = Modifier.height(12.dp))
 
-                Text("Account Security & Phone OTP", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                Text("Account Security", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                 Spacer(modifier = Modifier.height(6.dp))
                 val linkedPhone = privateInfo?.phoneNumber.orEmpty()
                 if (linkedPhone.isNotBlank()) {
@@ -378,43 +373,18 @@ fun ProfileDialog(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Verified: $linkedPhone", style = MaterialTheme.typography.bodySmall)
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            TextButton(
-                                onClick = {
-                                    phoneActionError = null
-                                    linkPhoneMode = PhoneOtpMode.UPDATE_LINKED_PHONE
-                                    showLinkPhoneDialog = true
-                                },
-                                enabled = !isUnlinkingPhone,
-                                modifier = Modifier.testTag("change_phone_button")
-                            ) {
-                                Text("Change")
-                            }
-                            TextButton(
-                                onClick = {
-                                    phoneActionError = null
-                                    showUnlinkPhoneConfirm = true
-                                },
-                                enabled = !isUnlinkingPhone,
-                                modifier = Modifier.testTag("unlink_phone_button")
-                            ) {
-                                Text("Unlink", color = palette.dangerRose)
-                            }
+                        TextButton(
+                            onClick = {
+                                phoneActionError = null
+                                showUnlinkPhoneConfirm = true
+                            },
+                            enabled = !isUnlinkingPhone,
+                            modifier = Modifier.testTag("unlink_phone_button")
+                        ) {
+                            Text("Unlink", color = palette.dangerRose)
                         }
                     }
-                } else {
-                    OutlinedButton(
-                        onClick = {
-                            phoneActionError = null
-                            linkPhoneMode = PhoneOtpMode.LINK_EXISTING_ACCOUNT
-                            showLinkPhoneDialog = true
-                        },
-                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("link_phone_button")
-                    ) {
-                        Icon(Icons.Rounded.PhoneAndroid, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Link Phone Number (SMS OTP)")
-                    }
+                    Spacer(modifier = Modifier.height(8.dp))
                 }
                 if (!phoneActionError.isNullOrBlank()) {
                     Spacer(modifier = Modifier.height(6.dp))
@@ -423,11 +393,8 @@ fun ProfileDialog(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )
+                    Spacer(modifier = Modifier.height(8.dp))
                 }
-
-                Spacer(modifier = Modifier.height(14.dp))
-                HorizontalDivider(color = palette.borderSubtle)
-                Spacer(modifier = Modifier.height(12.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -544,17 +511,6 @@ fun ProfileDialog(
                 }
             }
         }
-    }
-
-    if (showLinkPhoneDialog) {
-        PhoneOtpDialog(
-            mode = linkPhoneMode,
-            onDismiss = { showLinkPhoneDialog = false },
-            onSuccess = { phone ->
-                showLinkPhoneDialog = false
-                onPhoneLinked(phone)
-            }
-        )
     }
 
     if (showUnlinkPhoneConfirm) {

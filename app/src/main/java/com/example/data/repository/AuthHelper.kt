@@ -245,6 +245,7 @@ internal fun classifyPhoneVerificationFailure(
             code == "ERROR_MISSING_CLIENT_IDENTIFIER"
     val isConsoleNotConfigured =
         msg.contains("OPERATION_NOT_ALLOWED", ignoreCase = true) ||
+            msg.contains("17006") ||
             msg.contains("app-not-authorized", ignoreCase = true) ||
             msg.contains("missing", ignoreCase = true) ||
             code == "ERROR_OPERATION_NOT_ALLOWED" ||
@@ -264,6 +265,8 @@ internal fun classifyPhoneVerificationFailure(
             "reCAPTCHA verification was canceled before completion. Please finish the browser check or use Google Sign-In."
         isPlayIntegrityOrRecaptcha ->
             "App verification (Play Integrity / reCAPTCHA) could not complete on this emulator or Play Store build."
+        isConsoleNotConfigured ->
+            "Phone SMS authentication is not enabled in this Firebase project. Please use Google Sign-In."
         isInvalidCredentials ->
             "Invalid phone number or Firebase Phone Auth configuration error: $msg"
         else -> msg.ifBlank { "Phone verification failed." }
